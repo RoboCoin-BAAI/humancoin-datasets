@@ -14,7 +14,7 @@ if [ "$#" -eq 0 ]; then
 fi
 
 cd "$repo_dir"
-nohup /opt/ego/bin/python -u scripts/jingdong/pipeline.py "$@" \
+nohup /opt/ego/bin/python -u scripts/jingdong/run_batches.py "$@" \
     </dev/null >"$log_file" 2>&1 &
 pipeline_pid=$!
 echo "$pipeline_pid" >"$pid_file"
