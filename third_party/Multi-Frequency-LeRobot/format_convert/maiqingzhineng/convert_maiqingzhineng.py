@@ -37,7 +37,6 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from format_convert.field_naming import (
     CAMERA_OPTICAL_FRAME_CONVENTION,
-    HAND_FEATURES,
     HAND_LANDMARK_NAMES,
     MOTION_FEATURES,
     image_feature,
@@ -50,6 +49,10 @@ EYES = ("left", "right")
 CAMERAS = {
     "left": image_feature("head_left_rectified"),
     "right": image_feature("head_right_rectified"),
+}
+HAND_POINTS = {
+    "left": "observation.raw_hand_left_points",
+    "right": "observation.raw_hand_right_points",
 }
 POSE_NAMES = ["x", "y", "z", "qx", "qy", "qz", "qw"]
 POINT_NAMES = [f"{joint}_{axis}" for joint in HAND_LANDMARK_NAMES for axis in ("x", "y", "z")]
@@ -372,7 +375,7 @@ def source_geometry(info, cameras, ee_duplicates):
             frame="original left camera at frame 0 of this clip",
             alignment="not aligned to a dataset-wide world frame"),
         hand_points=dict(
-            features=[HAND_FEATURES["left_points"], HAND_FEATURES["right_points"]],
+            features=[HAND_POINTS["left"], HAND_POINTS["right"]],
             source_features=["left.obs_keypoints", "right.obs_keypoints"],
             point_order=HAND_LANDMARK_NAMES,
             point_order_basis="provider MANO joint_map order, equal to the canonical 21-landmark order",
@@ -381,10 +384,8 @@ def source_geometry(info, cameras, ee_duplicates):
             unit="meters",
             wrist_translation_semantics=info.get("wrist_translation_semantics")),
         wrist_pose=dict(
-            features=["observation.source.left_wrist_pose", "observation.source.right_wrist_pose"],
-            layout="x,y,z,qx,qy,qz,qw",
-            quaternion_order="xyzw",
-            note="translation duplicates landmark 0; rotation was not rewritten as 157-d MANO"),
+            published=False,
+            reason="provider wrist pose, gripper pose and hawor state are not copied"),
         end_effector_pose=dict(
             omitted_because_identical_to_wrist=ee_duplicates,
             source_features=["left.obs_ee_pose", "right.obs_ee_pose"]),
@@ -455,11 +456,11 @@ def convert(clip, output, ffprobe="ffprobe"):
             features[key] = feature
 
         numeric = [
-            (HAND_FEATURES["left_points"], recording["left_points"], POINT_NAMES, dict(
+            (HAND_POINTS["left"], recording["left_points"], POINT_NAMES, dict(
                 coordinate_frame="original_left_camera_at_frame_0", unit="meters",
                 point_order=HAND_LANDMARK_NAMES, producer="maiqingzhineng",
                 source_feature="left.obs_keypoints")),
-            (HAND_FEATURES["right_points"], recording["right_points"], POINT_NAMES, dict(
+            (HAND_POINTS["right"], recording["right_points"], POINT_NAMES, dict(
                 coordinate_frame="original_left_camera_at_frame_0", unit="meters",
                 point_order=HAND_LANDMARK_NAMES, producer="maiqingzhineng",
                 source_feature="right.obs_keypoints")),
@@ -467,16 +468,6 @@ def convert(clip, output, ffprobe="ffprobe"):
                 quaternion_order="xyzw", coordinate_frame="original_left_camera_at_frame_0",
                 source_feature="obs_head_pose",
                 alignment="clip origin only; not a dataset-wide world frame")),
-            ("observation.source.left_wrist_pose", recording["left_wrist"], POSE_NAMES, dict(
-                quaternion_order="xyzw", source_feature="left.obs_wrist_pose",
-                translation="duplicates hand_left wrist landmark")),
-            ("observation.source.right_wrist_pose", recording["right_wrist"], POSE_NAMES, dict(
-                quaternion_order="xyzw", source_feature="right.obs_wrist_pose",
-                translation="duplicates hand_right wrist landmark")),
-            ("observation.source.left_gripper_pose", recording["left_gripper"], indexed_names(7), dict(
-                source_feature="left.obs_gripper_pose", layout_status="unconfirmed; not a unit quaternion")),
-            ("observation.source.state", recording["state"], indexed_names(recording["state"].shape[1]), dict(
-                source_feature="observation.state", state_schema=info.get("state_schema"))),
             ("observation.source.rgb_timestamp_ns", recording["rgb_time"], ["timestamp_ns"], dict(
                 source_feature="obs_rgb_timestamps_ns", unit="nanoseconds")),
         ]
@@ -493,19 +484,18 @@ def convert(clip, output, ffprobe="ffprobe"):
 
         index = dict(timestamp=pa.array(timestamps), episode_index=pa.array(np.zeros(count, dtype=np.int64)),
                      frame_index=pa.array(np.arange(count)), index=pa.array(np.arange(count)),
-                     task_index=pa.array(recording["task_ids"]))
+                     task_index=pa.array(np.zeros(count, dtype=np.int64)))
         pq.write_table(pa.table(index), data / "master_index.parquet")
         converted = layout.create_empty_dataset_info(
             info["fps"], {**features, **layout.DEFAULT_FEATURES},
-            master_feature=CAMERAS["left"], robot_type=info.get("robot_type"))
-        converted.update(total_episodes=1, total_frames=count, total_tasks=len(recording["tasks"]),
-                         total_videos=2, splits={"train": "0:1"})
+            master_feature=CAMERAS["left"], robot_type="ego")
+        converted.update(total_episodes=1, total_frames=count, total_tasks=1,
+                         total_videos=2, splits={"train": "0:1"}, codebase_version="v2.1")
         write_json(stage / "meta/info.json", converted)
-        episode = dict(episode_index=0, tasks=recording["tasks"], length=count)
+        episode = dict(episode_index=0, tasks=[""], length=count)
         (stage / "meta/episodes.jsonl").write_text(json.dumps(episode, ensure_ascii=False) + "\n", encoding="utf-8")
-        (stage / "meta/tasks.jsonl").write_text("".join(
-            json.dumps(dict(task_index=index, task=text), ensure_ascii=False) + "\n"
-            for index, text in enumerate(recording["tasks"])), encoding="utf-8")
+        (stage / "meta/tasks.jsonl").write_text(
+            json.dumps(dict(task_index=0, task=""), ensure_ascii=False) + "\n", encoding="utf-8")
         (stage / "meta/episodes_stats.jsonl").write_text(
             json.dumps(dict(episode_index=0, stats=jsonable(stats)), allow_nan=False) + "\n", encoding="utf-8")
         segments = task_segments(recording["task_ids"], timestamps, recording["tasks"], info["fps"])
