@@ -44,7 +44,7 @@ def main(argv=None):
         matches = [item for item in client.objects(uri) if item["uri"] == uri]
         if len(matches) != 1 or matches[0]["size"] != downloaded.stat().st_size:
             raise RuntimeError("Downloaded CSV size verification failed")
-        paths = read_batch(downloaded)
+        paths = read_batch(downloaded, local_directory_name)
         downloaded.replace(csv_directory / downloaded.name)
     failed = 0
     for index, source in enumerate(paths, 1):

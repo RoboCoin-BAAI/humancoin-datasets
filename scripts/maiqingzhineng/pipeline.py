@@ -266,7 +266,7 @@ def main(argv=None):
             matches = [item for item in client.objects(uri) if item["uri"] == uri]
             if len(matches) != 1 or matches[0]["size"] != csv.stat().st_size:
                 raise ValueError("Batch CSV size verification failed")
-            paths = read_batch(csv)
+            paths = read_batch(csv, local_directory_name)
             csv.replace(report / csv.name)
         results = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
