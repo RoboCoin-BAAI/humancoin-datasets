@@ -2,7 +2,8 @@
 
 Each download unit is one ``stereo_1920x1200-*`` dataset inside a session, for
 example ``.../OE...__27b197d3/stereo_1920x1200-0/``. The local folder is flat:
-``{session}_{clip}``. Task directories end with
+``{session}_{clip}``. A session that only has a side-by-side
+``stereo_3840x1200-*.mp4`` is recorded and skipped. Task directories end with
 ``__`` plus 8 hex characters. Export, connectivity, and copy-control prefixes
 at the dataset root are recorded and skipped.
 """
@@ -23,6 +24,7 @@ TASK_NAME = re.compile(r".+__[0-9a-fA-F]{8}\Z")
 SESSION_NAME = re.compile(
     r"OE\d+_\d+_\d+__D_\d+_[0-9a-fA-F]+__[0-9a-fA-F]{8}\Z")
 CLIP_NAME = re.compile(r"stereo_1920x1200-[A-Za-z0-9][A-Za-z0-9-]*\Z")
+IGNORED_DIRECTORIES = {"@eaDir"}
 
 
 def local_directory_name(uri):
@@ -73,19 +75,22 @@ def discover(source, tool, config, workers=8):
         raise ValueError("No task directories found")
 
     def sessions_in(task):
-        found, unexpected = [], []
+        found, unexpected, ignored = [], [], []
         for name, path in list_directories(task, tool, config):
-            if SESSION_NAME.fullmatch(name):
+            if name in IGNORED_DIRECTORIES:
+                ignored.append(path)
+            elif SESSION_NAME.fullmatch(name):
                 found.append(path)
             else:
                 unexpected.append(path)
-        return found, unexpected
+        return found, unexpected, ignored
 
-    sessions, unexpected = [], []
+    sessions, unexpected, ignored = [], [], []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for found, extra in pool.map(sessions_in, sorted(tasks)):
+        for found, extra, ignored_here in pool.map(sessions_in, sorted(tasks)):
             sessions.extend(found)
             unexpected.extend(extra)
+            ignored.extend(ignored_here)
     if unexpected:
         sample = ", ".join(sorted(unexpected)[:5])
         raise ValueError("Unexpected directories under task prefixes: " + sample)
@@ -93,25 +98,31 @@ def discover(source, tool, config, workers=8):
         raise ValueError("No session directories found")
 
     def clips_in(session):
-        found, extra = [], []
+        found, extra, ignored_here = [], [], []
         for name, path in list_directories(session, tool, config):
-            if CLIP_NAME.fullmatch(name):
+            if name in IGNORED_DIRECTORIES:
+                ignored_here.append(path)
+            elif CLIP_NAME.fullmatch(name):
                 found.append(path)
             else:
                 extra.append(path)
-        if not found:
-            raise ValueError(f"Session contains no stereo clips: {session}")
-        return found, extra
+        return found, extra, ignored_here, None if found else session
 
-    clips, unexpected = [], []
+    clips, unexpected, empty_sessions = [], [], []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for found, extra in pool.map(clips_in, sorted(set(sessions))):
+        for found, extra, ignored_here, empty in pool.map(clips_in, sorted(set(sessions))):
             clips.extend(found)
             unexpected.extend(extra)
+            ignored.extend(ignored_here)
+            if empty:
+                empty_sessions.append(empty)
     if unexpected:
         sample = ", ".join(sorted(unexpected)[:5])
         raise ValueError("Unexpected directories under sessions: " + sample)
-    return sorted(set(clips)), sorted(skipped)
+    if not clips:
+        raise ValueError("No stereo clips found")
+    return (sorted(set(clips)), sorted(skipped), sorted(empty_sessions),
+            sorted(ignored))
 
 
 def main():
@@ -129,18 +140,24 @@ def main():
         parser.error("batch-size and workers must be positive")
     if list(args.output_dir.glob("batch_*.csv")) or (args.output_dir / "inventory.json").exists():
         parser.error("Output already contains an inventory; use a new directory")
-    clips, skipped = discover(
+    clips, skipped, empty_sessions, ignored = discover(
         args.source, args.ks3_tool, args.ks3_config, args.workers)
     batches = write_batches(args.output_dir, clips, args.batch_size,
                             {"source": args.source.rstrip("/") + "/",
                              "unit": "stereo clip directory",
-                             "skipped_prefixes": skipped})
+                             "skipped_prefixes": skipped,
+                             "sessions_without_clips": empty_sessions,
+                             "ignored_directories": ignored})
     inventory_path = args.output_dir / "inventory.json"
     inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
     inventory["total_clips"] = inventory.pop("total_sessions")
     inventory["clips"] = inventory.pop("sessions")
     inventory_path.write_text(json.dumps(inventory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Saved {len(clips)} clips in {len(batches)} batches -> {args.output_dir}")
+    if empty_sessions:
+        print(f"Skipped {len(empty_sessions)} sessions with no stereo_1920x1200 directory")
+    if ignored:
+        print(f"Ignored {len(ignored)} @eaDir directories")
 
 
 if __name__ == "__main__":
