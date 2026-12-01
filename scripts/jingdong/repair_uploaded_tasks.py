@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime
 import json
+import shutil
 from pathlib import Path
 import sys
 
@@ -13,26 +14,28 @@ FILES = ('annotation/episode_000000_structured.json', 'meta/episodes.jsonl', 'me
 
 def repair(client, destination, folder, apply=False):
     destination = prefix(destination)
-    original, updated = folder / 'original', folder / 'updated'
+    folder = Path(folder)
+    if folder.is_symlink():
+        raise ValueError(f'Refusing symlink work directory: {folder}')
+    updated = folder / 'working'
     for name in FILES:
         uri = destination + name
         matches = [item for item in client.objects(uri) if item['uri'] == uri]
         if len(matches) != 1:
             raise ValueError(f'Expected exactly one object: {uri}')
-        client.download(dict(matches[0], source_uri=uri), original / name)
-    labels = json.loads((original / FILES[0]).read_text(encoding='utf-8'))
+        client.download(dict(matches[0], source_uri=uri), updated / name)
+    labels = json.loads((updated / FILES[0]).read_text(encoding='utf-8'))
     task = labels.get('task_name')
     if task is None:
         task = ''
     if not isinstance(task, str):
         raise ValueError('task_name must be a string or null')
-    episodes = [json.loads(line) for line in (original / FILES[1]).read_text(encoding='utf-8').splitlines() if line.strip()]
+    episodes = [json.loads(line) for line in (updated / FILES[1]).read_text(encoding='utf-8').splitlines() if line.strip()]
     if len(episodes) != 1 or episodes[0].get('episode_index') != 0:
         raise ValueError('Expected one episode with episode_index 0')
     episodes[0]['tasks'] = [task]
     for name in FILES:
         (updated / name).parent.mkdir(parents=True, exist_ok=True)
-    (updated / FILES[0]).write_bytes((original / FILES[0]).read_bytes())
     (updated / FILES[1]).write_text(json.dumps(episodes[0], ensure_ascii=False) + '\n', encoding='utf-8')
     (updated / FILES[2]).write_text(json.dumps(dict(task_index=0, task=task), ensure_ascii=False) + '\n', encoding='utf-8')
     if apply:
@@ -44,6 +47,9 @@ def repair(client, destination, folder, apply=False):
             client.copy(destination + name, str(target))
             if target.read_bytes() != (updated / name).read_bytes():
                 raise RuntimeError(f'Uploaded content mismatch: {name}')
+        # All three objects have been uploaded and read back successfully.
+        # Delete only this instance's work directory created beneath output-dir.
+        shutil.rmtree(folder)
     return dict(status='done' if apply else 'prepared', task_name=task,
                 destination=destination, frame_task_indices_modified=False)
 
