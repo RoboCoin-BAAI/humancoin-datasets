@@ -9,7 +9,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 
-FILES = ('annotation/episode_000000_structured.json', 'meta/episodes.jsonl', 'meta/tasks.jsonl')
+FILES = ('annotation/episode_000000_structured.json', 'meta/episodes.jsonl',
+         'meta/tasks.jsonl', 'meta/info.json')
 
 
 def repair(client, destination, folder, apply=False):
@@ -38,6 +39,9 @@ def repair(client, destination, folder, apply=False):
         (updated / name).parent.mkdir(parents=True, exist_ok=True)
     (updated / FILES[1]).write_text(json.dumps(episodes[0], ensure_ascii=False) + '\n', encoding='utf-8')
     (updated / FILES[2]).write_text(json.dumps(dict(task_index=0, task=task), ensure_ascii=False) + '\n', encoding='utf-8')
+    info = json.loads((updated / 'meta/info.json').read_text(encoding='utf-8'))
+    info['total_tasks'] = 1
+    atomic_json(updated / 'meta/info.json', info)
     if apply:
         for name in FILES:
             client.copy(str(updated / name), destination + name)
@@ -47,7 +51,7 @@ def repair(client, destination, folder, apply=False):
             client.copy(destination + name, str(target))
             if target.read_bytes() != (updated / name).read_bytes():
                 raise RuntimeError(f'Uploaded content mismatch: {name}')
-        # All three objects have been uploaded and read back successfully.
+        # All objects have been uploaded and read back successfully.
         # Delete only this instance's work directory created beneath output-dir.
         shutil.rmtree(folder)
     return dict(status='done' if apply else 'prepared', task_name=task,
