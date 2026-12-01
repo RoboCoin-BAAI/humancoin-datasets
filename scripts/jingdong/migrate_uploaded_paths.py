@@ -1,6 +1,7 @@
 """Preview or migrate uploaded Jingdong paths, with a persistent recovery journal."""
 import argparse
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import sys
@@ -107,7 +108,10 @@ def main():
     parser.add_argument('--ks3-tool', default='/opt/ks3/ks3util-2.18')
     parser.add_argument('--ks3-config', default='/opt/ks3/ks3util-config-team')
     parser.add_argument('--apply', action='store_true', help='Copy, verify, update records and delete old objects')
+    parser.add_argument('--workers', type=int, default=1, help='Concurrent dataset migrations')
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error('--workers must be positive')
     client = KS3(args.ks3_tool, args.ks3_config)
     journal = args.report_root / 'path_migrations'
     journal.mkdir(parents=True, exist_ok=True)
@@ -117,10 +121,16 @@ def main():
             if not batch.is_dir():
                 continue
             try:
-                with lock(batch / '.lock'):
-                    for path in sorted(batch.glob('instance-*.json')):
+                with lock(batch / '.lock'), ThreadPoolExecutor(max_workers=args.workers) as executor:
+                    futures = {
+                        executor.submit(migrate, client, path,
+                                        journal / (batch.name + '_' + path.name), args.apply): path
+                        for path in sorted(batch.glob('instance-*.json'))
+                    }
+                    for future in as_completed(futures):
+                        path = futures[future]
                         try:
-                            result = migrate(client, path, journal / (batch.name + '_' + path.name), args.apply)
+                            result = future.result()
                             if result:
                                 print(json.dumps({k: v for k, v in result.items() if k != 'manifest'}, ensure_ascii=False), flush=True)
                         except Exception as error:
