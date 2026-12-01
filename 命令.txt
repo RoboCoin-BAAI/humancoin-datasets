@@ -1,0 +1,20 @@
+  # 生成清单
+  python -m humancoin_datasets.download_data.maiqingzhineng.inventory \
+  --output-dir /root/data/maiqingzhineng/batches
+
+  # 将整理好的csv，上传回对应ks3的路径下，会自动创建ks3路径下batch_csv文件夹
+  python -m humancoin_datasets.upload_data.base.upload_batches \
+  --csv-dir "$HOME/data/maiqingzhineng/batches" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/
+
+  # 按batch将数据下载
+  python -m humancoin_datasets.download_data.base.batch \
+  --source ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/ \
+  --batch-id 1 \
+  --output-dir "$HOME/data/maiqingzhineng"
+
+
+ # 转化数据
+  python third_party/Multi-Frequency-LeRobot/format_convert/maiqingzhineng/convert_maiqingzhineng.py \
+  --source "$HOME/data/maiqingzhineng/batch_0000001" \
+  --output-dir "$HOME/data/maiqingzhineng_humancoin/batch_0000001"
