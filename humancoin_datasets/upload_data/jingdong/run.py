@@ -8,6 +8,7 @@ import re
 
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
+from humancoin_datasets.upload_data.jingdong.tasks import sync_task
 
 
 def plan(batch, destination):
@@ -41,9 +42,19 @@ def plan(batch, destination):
                 or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
             raise ValueError(f"Invalid rectified left video specification: {session}")
         height, width = shape[:2]
-        group = f"l1_{area}_{task}_{width}x{height}_{fps:g}fps"
+        views = sum(feature.get("dtype") == "video" for feature in info["features"].values())
+        name = labels.get("task_name")
+        if name is None:
+            name = "other_task"
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Invalid task_name in {annotation}")
+        name = re.sub(r"[\s-]+", "_", name.strip().lower())
+        if not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", name):
+            raise ValueError(f"Unsafe task_name for directory in {annotation}")
+        group = f"l1_{area}_{task}_{width}x{height}_{fps:g}fps_{views}views"
+        instance = f"l1_{area}_{name}_{session.name}"
         items.append(dict(local=str(session), destination=destination + group +
-                          "/" + session.name + "/", info=info))
+                          "/" + instance + "/", info=info))
     return items
 
 
@@ -69,6 +80,8 @@ def main(argv=None):
         local = Path(item["local"])
         result = dict(local=str(local), destination=item["destination"])
         try:
+            sync_task(local)
+            item["info"] = json.loads((local / "meta/info.json").read_text(encoding="utf-8"))
             validate_dataset_load(local, "HumanCOIN/" + local.name, item["info"])
             result.update(client.upload_directory(local, item["destination"], recursive_copy=True,
                                                   exclude=("annotation/argus",)))

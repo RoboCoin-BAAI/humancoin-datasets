@@ -4,6 +4,19 @@ import copy
 import re
 
 
+def normalize_record(record, fields):
+    """Repair punctuation around known keys without dropping unknown fields."""
+    result = copy.deepcopy(record)
+    for key in list(result):
+        clean = key.strip(" \t\r\n\"'“”‘’,，:：")
+        if clean != key and clean in fields:
+            value = result.pop(key)
+            if clean in result and result[clean] != value:
+                raise ValueError(f"Conflicting values for normalized field {clean}")
+            result[clean] = value
+    return result
+
+
 def build(prepared):
     from review.standard import normalize_verb, validate_final, typed_attributes
     from review.annotation_input import action_text
@@ -32,7 +45,15 @@ def build(prepared):
     result["objects"] = objects
     rows = []
     for original in prepared["subtask"]:
-        row = copy.deepcopy(original)
+        row = normalize_record(original, {
+            "start_s", "end_s", "arm", "action", "object", "destination",
+            "spatial_relation", "contribution", "progress", "hands_visible",
+            "hands_wearing", "text",
+        })
+        for name in ("object", "destination", "spatial_relation"):
+            value = row.get(name)
+            if isinstance(value, list) and all(isinstance(item, str) for item in value):
+                row[name] = "; ".join(value) if value else None
         text = row.get("text") or action_text(row.get("action"), row.get("object"))
         row["text"] = text
         labels = row.get("action")
@@ -69,6 +90,12 @@ def build(prepared):
             raise ValueError(f"Segment {len(rows)} has an invalid time interval")
         rows.append(row)
     result["subtask"] = rows
+    for event in result.get("key_events", []):
+        value = event.get("outcome")
+        if isinstance(value, str):
+            clean = value.strip(" \t\r\n\"'“”‘’,，:：").lower()
+            if clean in ("success", "failure", "unclear"):
+                event["outcome"] = clean
     result["actions"] = dict(vocabulary=list(dict.fromkeys(
         verb for row in rows for verb in row["action"])))
     validate_final(result)
