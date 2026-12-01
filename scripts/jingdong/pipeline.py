@@ -2,12 +2,14 @@
 
 import argparse
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 
 REPO = Path(__file__).resolve().parents[2]
@@ -19,6 +21,26 @@ from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.jingdong.run import plan as upload_plan
 
 STAGES = ("download", "convert", "load", "quality", "annotate", "upload")
+
+
+def cleanup_instance(raw, converted, args, record, record_path):
+    """Remove only this instance's directories after verified upload."""
+    if record["stages"]["upload"].get("status") != "done":
+        raise ValueError("Cleanup requires a verified upload")
+    targets = ((raw, args.raw_root / args.batch_id),
+               (converted, args.output_root / args.batch_id))
+    for path, batch in targets:
+        if path.is_symlink() or path.resolve().parent != batch.resolve():
+            raise ValueError(f"Unsafe instance cleanup path: {path}")
+        if path.name != record["instance"]:
+            raise ValueError(f"Cleanup instance mismatch: {path}")
+    record["cleanup"] = dict(status="running", started_at=now())
+    atomic_json(record_path, record)
+    for path, _ in targets:
+        if path.exists():
+            shutil.rmtree(path)
+    record["cleanup"].update(status="done", finished_at=now())
+    atomic_json(record_path, record)
 
 
 def now():
@@ -64,10 +86,12 @@ def process_instance(uri, args, client, report):
         record.update(identity=identity, identity_hash=identity_hash, status="pending")
         record["stages"]["upload"] = dict(status="pending", reason="destination_changed")
         atomic_json(record_path, record)
-    # Resume only a recorded, complete run whose published local dataset still exists.
-    if (record.get("status") == "done" and annotation.is_file()
-            and (converted / "meta/info.json").is_file()):
-        print(f"REUSE {name}: all stages completed", flush=True)
+    if record["stages"]["upload"].get("status") == "done":
+        if args.delete_local:
+            cleanup_instance(raw, converted, args, record, record_path)
+        record["status"] = "done"
+        atomic_json(record_path, record)
+        print(f"REUSE {name}: already uploaded", flush=True)
         return record
     downloader = KS3Downloader(raw.parent, args.ks3_tool, args.ks3_config, args.jobs)
     actions = {
@@ -123,6 +147,8 @@ def process_instance(uri, args, client, report):
         atomic_json(record_path, record)
     record.update(status="done", finished_at=now())
     atomic_json(record_path, record)
+    if args.delete_local:
+        cleanup_instance(raw, converted, args, record, record_path)
     return record
 
 
@@ -154,11 +180,19 @@ def main(argv=None):
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=64)
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Concurrent instances; stages within each instance remain sequential")
+    cleanup = parser.add_mutually_exclusive_group()
+    cleanup.add_argument("--delete-local", dest="delete_local", action="store_true",
+                         help="Delete local instance data after verified upload (default)")
+    cleanup.add_argument("--keep-local", dest="delete_local", action="store_false",
+                         help="Keep local instance data after upload")
+    parser.set_defaults(delete_local=True)
     parser.add_argument("--prepare-batches", action="store_true",
                         help="Generate and upload missing batch inventories before processing")
     args = parser.parse_args(argv)
-    if args.jobs < 1 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
-        parser.error("jobs and sample-fps must be positive")
+    if args.jobs < 1 or args.workers < 1 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
+        parser.error("jobs, workers and sample-fps must be positive")
     for name in ("raw_root", "output_root", "report_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     args.source, args.destination = prefix(args.source), prefix(args.destination)
@@ -185,17 +219,20 @@ def main(argv=None):
             paths = read_batch(csv)
             csv.replace(report / csv.name)
         results = []
-        for uri in paths:
-            try:
-                result = process_instance(uri, args, client, report)
-            except Exception as error:
-                result = dict(instance=uri.rstrip("/").rsplit("/", 1)[-1],
-                              status="failed", error=str(error))
-                atomic_json(report / (result["instance"] + "_error.json"), result)
-            results.append(result)
-            atomic_json(report / "summary.json", dict(
-                batch=args.batch_id, total=len(paths), processed=len(results),
-                done=sum(r["status"] == "done" for r in results), results=results))
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futures = {pool.submit(process_instance, uri, args, client, report): uri for uri in paths}
+            for future in as_completed(futures):
+                uri = futures[future]
+                try:
+                    result = future.result()
+                except Exception as error:
+                    result = dict(instance=uri.rstrip("/").rsplit("/", 1)[-1],
+                                  status="failed", error=str(error))
+                    atomic_json(report / (result["instance"] + "_error.json"), result)
+                results.append(result)
+                atomic_json(report / "summary.json", dict(
+                    batch=args.batch_id, total=len(paths), processed=len(results),
+                    done=sum(r["status"] == "done" for r in results), results=results))
         return int(any(result["status"] != "done" for result in results))
 
 
