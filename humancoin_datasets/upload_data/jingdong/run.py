@@ -65,7 +65,13 @@ def main(argv=None):
     parser.add_argument("--ks3-tool", type=Path, default=Path("/opt/ks3/ks3util-2.18"))
     parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--batch-id", help="Batch ID when batch-dir is not named batch_XXXXXXX")
+    parser.add_argument("--source-prefix", default="ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/jingdong/202611/",
+                        help="Original instance root for the final path CSV")
     args = parser.parse_args(argv)
+    from humancoin_datasets.download_data.base.batch import batch_name
+    inferred = args.batch_dir.name if args.batch_dir.name.startswith('batch_') else args.batch_dir.parent.name
+    batch = batch_name(args.batch_id or inferred)
     # Build the whole batch plan before any remote writes.
     items = plan(args.batch_dir, args.destination)
     for item in items:
@@ -74,7 +80,9 @@ def main(argv=None):
         return 0
     client = KS3(args.ks3_tool, args.ks3_config)
     report_path = args.batch_dir.expanduser().resolve().with_name(args.batch_dir.name + "_upload.json")
-    results = []
+    previous = json.loads(report_path.read_text(encoding='utf-8')) if report_path.exists() else {}
+    results = [row for row in previous.get('results', [])
+               if row.get('status') == 'done' and row.get('destination', '').startswith(prefix(args.destination))]
     failed = 0
     for item in items:
         local = Path(item["local"])
@@ -89,9 +97,21 @@ def main(argv=None):
         except Exception as error:
             failed += 1
             result.update(status="failed", error=str(error))
+        if result['status'] == 'done':
+            results = [row for row in results if row['local'] != result['local']]
+        elif any(row['local'] == result['local'] and row['status'] == 'done' for row in results):
+            # A later failed retry does not invalidate an earlier verified upload.
+            atomic_json(report_path, dict(results=results, failed=failed, total=len(items)))
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            continue
         results.append(result)
         atomic_json(report_path, dict(results=results, failed=failed, total=len(items)))
         print(json.dumps(result, ensure_ascii=False), flush=True)
+    from humancoin_datasets.upload_data.jingdong.final_batches import publish
+    rows = [(prefix(args.source_prefix) + Path(row['local']).name + '/', row['destination'])
+            for row in results if row['status'] == 'done']
+    if rows:
+        publish(rows, batch, args.destination, report_path.parent / 'final_batch_csv', client)
     return int(failed > 0)
 
 
