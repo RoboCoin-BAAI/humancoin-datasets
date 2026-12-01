@@ -135,8 +135,6 @@ def process_instance(uri, args, client, report):
             if stage in ("convert", "annotate"):
                 with log.open("a", encoding="utf-8") as stream:
                     run_logged_stage(stage, args, raw, converted, annotation, stream)
-                if stage == "annotate":
-                    sync_task(converted)
             else:
                 result = actions[stage]()
                 if stage == "upload":
