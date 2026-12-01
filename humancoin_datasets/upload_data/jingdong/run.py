@@ -8,6 +8,7 @@ import re
 
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
+from humancoin_datasets.upload_data.jingdong.tasks import sync_task
 
 
 def plan(batch, destination):
@@ -69,6 +70,8 @@ def main(argv=None):
         local = Path(item["local"])
         result = dict(local=str(local), destination=item["destination"])
         try:
+            sync_task(local)
+            item["info"] = json.loads((local / "meta/info.json").read_text(encoding="utf-8"))
             validate_dataset_load(local, "HumanCOIN/" + local.name, item["info"])
             result.update(client.upload_directory(local, item["destination"], recursive_copy=True,
                                                   exclude=("annotation/argus",)))

@@ -19,6 +19,7 @@ from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.base.run import read_batch
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.jingdong.run import plan as upload_plan
+from humancoin_datasets.upload_data.jingdong.tasks import sync_task
 
 STAGES = ("download", "convert", "load", "quality", "annotate", "upload")
 
@@ -128,10 +129,14 @@ def process_instance(uri, args, client, report):
         print(f"{name}: {stage}", flush=True)
         log = report / (name + "_" + stage + ".log")
         try:
+            if stage == "upload":
+                sync_task(converted)
             # Keep subprocess diagnostics per instance, including errors before model dispatch.
             if stage in ("convert", "annotate"):
                 with log.open("a", encoding="utf-8") as stream:
                     run_logged_stage(stage, args, raw, converted, annotation, stream)
+                if stage == "annotate":
+                    sync_task(converted)
             else:
                 result = actions[stage]()
                 if stage == "upload":
