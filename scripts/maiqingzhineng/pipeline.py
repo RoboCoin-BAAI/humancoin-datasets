@@ -1,14 +1,14 @@
-"""Process a Maiqingzhineng batch with per-session stage records and upload gating.
+"""Process a Maiqingzhineng batch with per-clip stage records and upload gating.
 
-A batch CSV lists session directories. Each session contains one or more
-``stereo_1920x1200-*`` clips. Stages run in order for a session, and clips
-inside that session stay sequential:
+A batch CSV lists ``stereo_1920x1200-*`` clip directories. Each clip is stored
+directly under the batch as ``{session}_{clip}``. Stages run in order
+for one clip:
 
 download, convert, load, quality, annotate, upload.
 
-``quality`` is recorded as not configured. Upload groups each clip by the
-annotated area and common task, then removes the local session only after
-every clip upload has been size-checked.
+``quality`` is recorded as not configured. Upload groups the clip by the
+annotated area and common task, then removes that clip's local data only after
+its upload has been size-checked.
 """
 
 import argparse
@@ -29,9 +29,11 @@ sys.path.insert(0, str(REPO))
 
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.base.run import read_batch
-from humancoin_datasets.download_data.maiqingzhineng.inventory import SESSION_NAME
+from humancoin_datasets.download_data.maiqingzhineng.inventory import (
+    CLIP_NAME, SESSION_NAME, local_directory_name)
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.maiqingzhineng.run import CLIP_NAME, plan as upload_plan
+from humancoin_datasets.upload_data.maiqingzhineng.run import plan as upload_plan
+from humancoin_datasets.annotation_tasks import sync_task
 
 STAGES = ("download", "convert", "load", "quality", "annotate", "upload")
 LEFT_VIDEO = Path("videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4")
@@ -56,48 +58,37 @@ def batch_lock(path):
         yield
 
 
-def session_name(uri):
-    name = uri.rstrip("/").rsplit("/", 1)[-1]
-    if not SESSION_NAME.fullmatch(name):
-        raise ValueError(f"Expected a Maiqingzhineng session directory: {uri}")
-    return name
+def clip_identity(uri):
+    parts = uri.rstrip("/").split("/")
+    if len(parts) < 2:
+        raise ValueError(f"Expected a Maiqingzhineng stereo clip: {uri}")
+    session, clip = parts[-2], parts[-1]
+    if not SESSION_NAME.fullmatch(session) or not CLIP_NAME.fullmatch(clip):
+        raise ValueError(f"Expected a Maiqingzhineng stereo clip: {uri}")
+    return session, clip
 
 
-def session_clips(raw):
-    if not raw.is_dir():
-        raise ValueError(f"Downloaded session does not exist: {raw}")
-    clips = sorted(path for path in raw.iterdir()
-                   if path.is_dir() and not path.is_symlink() and CLIP_NAME.fullmatch(path.name))
-    if not clips:
-        raise ValueError(f"Downloaded session contains no stereo clips: {raw}")
-    return clips
-
-
-def clip_dataset(converted_session, clip):
-    return converted_session / clip.name
-
-
-def stage_complete(stage, raw, converted_session, clips):
+def stage_complete(stage, raw, converted):
     if stage == "download":
         return (raw / ".ks3_download.json").is_file()
     if stage == "convert":
-        return all((clip_dataset(converted_session, clip) / "meta/info.json").is_file() for clip in clips)
+        return (converted / "meta/info.json").is_file()
     if stage == "annotate":
-        return all((clip_dataset(converted_session, clip) / ANNOTATION).is_file() for clip in clips)
+        return (converted / ANNOTATION).is_file()
     return False
 
 
-def cleanup_session(raw, converted_session, args, record, record_path):
-    """Remove only this session's raw and converted directories after verified upload."""
+def cleanup_clip(raw, converted, args, record, record_path):
+    """Remove only this clip's raw and converted directories after verified upload."""
     if record["stages"]["upload"].get("status") != "done":
         raise ValueError("Cleanup requires a verified upload")
     targets = ((raw, args.raw_root / args.batch_id),
-               (converted_session, args.output_root / args.batch_id))
+               (converted, args.output_root / args.batch_id))
     for path, batch in targets:
         if path.is_symlink() or path.resolve().parent != batch.resolve():
-            raise ValueError(f"Unsafe session cleanup path: {path}")
-        if path.name != record["session"]:
-            raise ValueError(f"Cleanup session mismatch: {path}")
+            raise ValueError(f"Unsafe clip cleanup path: {path}")
+        if path.name != record["local_name"]:
+            raise ValueError(f"Cleanup clip mismatch: {path}")
     record["cleanup"] = dict(status="running", started_at=now())
     atomic_json(record_path, record)
     for path, _ in targets:
@@ -107,53 +98,51 @@ def cleanup_session(raw, converted_session, args, record, record_path):
     atomic_json(record_path, record)
 
 
-def run_logged_stage(stage, args, raw, converted_session, clips, stream):
+def run_logged_stage(stage, args, raw, converted, stream):
     from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
 
+    name = raw.name
     if stage == "convert":
-        for clip in clips:
-            target = clip_dataset(converted_session, clip)
-            if (target / "meta/info.json").is_file():
-                print(f"REUSE {clip.name}: convert", file=stream, flush=True)
-                continue
-            print(f"{clip.name}: convert", file=stream, flush=True)
-            command([args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/maiqingzhineng/convert_maiqingzhineng.py",
-                     "--source", clip, "--output-dir", target, "--ffprobe", args.ffprobe], stream)
+        if (converted / "meta/info.json").is_file():
+            print(f"REUSE {name}: convert", file=stream, flush=True)
+            return None
+        print(f"{name}: convert", file=stream, flush=True)
+        command([args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/maiqingzhineng/convert_maiqingzhineng.py",
+                 "--source", raw, "--output-dir", converted, "--ffprobe", args.ffprobe], stream)
         return None
     if stage == "load":
-        for clip in clips:
-            target = clip_dataset(converted_session, clip)
-            print(f"{clip.name}: load", file=stream, flush=True)
-            validate_dataset_load(target, "HumanCOIN/" + clip.name,
-                                  json.loads((target / "meta/info.json").read_text(encoding="utf-8")))
+        print(f"{name}: load", file=stream, flush=True)
+        validate_dataset_load(converted, "HumanCOIN/" + name,
+                              json.loads((converted / "meta/info.json").read_text(encoding="utf-8")))
         return None
     if stage == "annotate":
-        for clip in clips:
-            target = clip_dataset(converted_session, clip)
-            annotation = target / ANNOTATION
-            if annotation.is_file():
-                print(f"REUSE {clip.name}: annotate", file=stream, flush=True)
-                continue
-            print(f"{clip.name}: annotate", file=stream, flush=True)
+        annotation = converted / ANNOTATION
+        if annotation.is_file():
+            print(f"REUSE {name}: annotate", file=stream, flush=True)
+        else:
+            print(f"{name}: annotate", file=stream, flush=True)
             command([args.python, REPO / "third_party/argus/review/base/run.py",
-                     "--data", target / LEFT_VIDEO, "--output", annotation,
+                     "--data", converted / LEFT_VIDEO, "--output", annotation,
                      "--model", args.model, "--sample-fps", args.sample_fps, "--cap", "0"], stream)
+        sync_task(converted)
         return None
     raise ValueError(f"No logged command for {stage}")
 
 
-def process_session(uri, args, client, report):
+def process_clip(uri, args, client, report):
     from humancoin_datasets.download_data.downloader import KS3Downloader
 
-    name = session_name(uri)
-    raw = args.raw_root / args.batch_id / name
-    converted_session = args.output_root / args.batch_id / name
+    session, clip = clip_identity(uri)
+    local_name = local_directory_name(uri)
+    name = session + "__" + clip
+    raw = args.raw_root / args.batch_id / local_name
+    converted = args.output_root / args.batch_id / local_name
     record_path = report / (name + ".json")
-    identity = dict(source=uri, raw=str(raw), output=str(converted_session),
+    identity = dict(source=uri, raw=str(raw), output=str(converted),
                     destination=args.destination, model=args.model, sample_fps=args.sample_fps)
     identity_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else dict(
-        session=name, identity=identity, identity_hash=identity_hash,
+        session=session, clip=clip, local_name=local_name, identity=identity, identity_hash=identity_hash,
         stages={stage: {"status": "pending"} for stage in STAGES})
     if record.get("identity_hash") != identity_hash:
         previous_identity = dict(record.get("identity", {}))
@@ -165,7 +154,7 @@ def process_session(uri, args, client, report):
         atomic_json(record_path, record)
     if record["stages"]["upload"].get("status") == "done":
         if args.delete_local:
-            cleanup_session(raw, converted_session, args, record, record_path)
+            cleanup_clip(raw, converted, args, record, record_path)
         record["status"] = "done"
         atomic_json(record_path, record)
         print(f"REUSE {name}: already uploaded", flush=True)
@@ -178,34 +167,28 @@ def process_session(uri, args, client, report):
             record["stages"][stage] = dict(status="not_configured")
             atomic_json(record_path, record)
             continue
-        clips = [] if stage == "download" else session_clips(raw)
-        if stage_complete(stage, raw, converted_session, clips):
+        if stage_complete(stage, raw, converted):
             record["stages"][stage] = dict(
-                previous, status="done", reused=True, completion_basis="existing_artifact",
-                clips=[clip.name for clip in clips])
+                previous, status="done", reused=True, completion_basis="existing_artifact", clip=clip)
             atomic_json(record_path, record)
             print(f"REUSE {name}: {stage}", flush=True)
             continue
         record["stages"][stage] = dict(status="running", started_at=now(),
-                                      attempts=previous.get("attempts", 0) + 1,
-                                      clips=[clip.name for clip in clips])
+                                      attempts=previous.get("attempts", 0) + 1, clip=clip)
         atomic_json(record_path, record)
         print(f"{name}: {stage}", flush=True)
         log = report / (name + "_" + stage + ".log")
         try:
             if stage == "download":
-                downloader.download(uri)
+                downloader.download(uri, name=local_name)
             elif stage == "upload":
-                uploaded = []
-                for clip in clips:
-                    target = clip_dataset(converted_session, clip)
-                    destination = upload_plan(target, args.destination)[0]["destination"]
-                    uploaded.append(client.upload_directory(
-                        target, destination, recursive_copy=True, exclude=("annotation/argus",)))
-                record["stages"][stage]["result"] = uploaded
+                sync_task(converted)
+                destination = upload_plan(converted, args.destination)[0]["destination"]
+                record["stages"][stage]["result"] = client.upload_directory(
+                    converted, destination, recursive_copy=True, exclude=("annotation/argus",))
             else:
                 with log.open("a", encoding="utf-8") as stream:
-                    run_logged_stage(stage, args, raw, converted_session, clips, stream)
+                    run_logged_stage(stage, args, raw, converted, stream)
             record["stages"][stage].update(status="done", finished_at=now())
         except Exception as error:
             record["stages"][stage].update(status="failed", finished_at=now(),
@@ -218,7 +201,7 @@ def process_session(uri, args, client, report):
     record.update(status="done", finished_at=now())
     atomic_json(record_path, record)
     if args.delete_local:
-        cleanup_session(raw, converted_session, args, record, record_path)
+        cleanup_clip(raw, converted, args, record, record_path)
     return record
 
 
@@ -249,12 +232,12 @@ def main(argv=None):
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=64)
     parser.add_argument("--workers", type=int, default=1,
-                        help="Concurrent sessions; clips and stages within a session remain sequential")
+                        help="Concurrent clips; stages within each clip remain sequential")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--delete-local", dest="delete_local", action="store_true",
-                         help="Delete local session data after verified upload (default)")
+                         help="Delete local clip data after verified upload (default)")
     cleanup.add_argument("--keep-local", dest="delete_local", action="store_false",
-                         help="Keep local session data after upload")
+                         help="Keep local clip data after upload")
     parser.set_defaults(delete_local=True)
     parser.add_argument("--prepare-batches", action="store_true",
                         help="Generate and upload missing batch inventories before processing")
@@ -287,16 +270,19 @@ def main(argv=None):
             csv.replace(report / csv.name)
         results = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            futures = {pool.submit(process_session, uri, args, client, report): uri for uri in paths}
+            futures = {pool.submit(process_clip, uri, args, client, report): uri for uri in paths}
             for future in as_completed(futures):
                 uri = futures[future]
                 try:
                     result = future.result()
                 except Exception as error:
-                    label = uri.rstrip("/").rsplit("/", 1)[-1]
-                    if not SESSION_NAME.fullmatch(label):
+                    try:
+                        session, clip = clip_identity(uri)
+                        label = session + "__" + clip
+                        result = dict(session=session, clip=clip, status="failed", error=str(error))
+                    except ValueError:
                         label = hashlib.sha256(uri.encode()).hexdigest()[:16]
-                    result = dict(session=label, status="failed", error=str(error))
+                        result = dict(clip=label, status="failed", error=str(error))
                     atomic_json(report / (label + "_error.json"), result)
                 results.append(result)
                 atomic_json(report / "summary.json", dict(

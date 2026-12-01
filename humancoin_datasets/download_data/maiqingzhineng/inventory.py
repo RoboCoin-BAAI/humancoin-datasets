@@ -1,13 +1,15 @@
-"""Plan Maiqingzhineng session directories into 100-session download CSVs.
+"""Plan Maiqingzhineng stereo clips into download CSVs.
 
-Each download unit is one session directory under a task prefix, for example
-``.../家庭生活-厨房-餐厨事务-切菜__adb2aab8/OE...__27b197d3/``.
-Task directories end with ``__`` plus 8 hex characters. Export, connectivity,
-and copy-control prefixes at the dataset root are recorded and skipped.
+Each download unit is one ``stereo_1920x1200-*`` dataset inside a session, for
+example ``.../OE...__27b197d3/stereo_1920x1200-0/``. The local folder is flat:
+``{session}_{clip}``. Task directories end with
+``__`` plus 8 hex characters. Export, connectivity, and copy-control prefixes
+at the dataset root are recorded and skipped.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +22,26 @@ SOURCE = "ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/"
 TASK_NAME = re.compile(r".+__[0-9a-fA-F]{8}\Z")
 SESSION_NAME = re.compile(
     r"OE\d+_\d+_\d+__D_\d+_[0-9a-fA-F]+__[0-9a-fA-F]{8}\Z")
+CLIP_NAME = re.compile(r"stereo_1920x1200-[A-Za-z0-9][A-Za-z0-9-]*\Z")
+
+
+def local_directory_name(uri):
+    """Flat local folder: ``{session}_{clip}`` directly under the batch."""
+    parts = uri.rstrip("/").split("/")
+    if len(parts) < 2:
+        return None
+    session, clip = parts[-2], parts[-1]
+    if SESSION_NAME.fullmatch(session) and CLIP_NAME.fullmatch(clip):
+        return session + "_" + clip
+    return None
+
+
+def split_local_directory_name(name):
+    session, marker, tail = name.partition("_stereo_1920x1200-")
+    clip = "stereo_1920x1200-" + tail
+    if marker and SESSION_NAME.fullmatch(session) and CLIP_NAME.fullmatch(clip):
+        return session, clip
+    return None
 
 
 def list_directories(uri, tool, config):
@@ -69,7 +91,27 @@ def discover(source, tool, config, workers=8):
         raise ValueError("Unexpected directories under task prefixes: " + sample)
     if not sessions:
         raise ValueError("No session directories found")
-    return sorted(set(sessions)), sorted(skipped)
+
+    def clips_in(session):
+        found, extra = [], []
+        for name, path in list_directories(session, tool, config):
+            if CLIP_NAME.fullmatch(name):
+                found.append(path)
+            else:
+                extra.append(path)
+        if not found:
+            raise ValueError(f"Session contains no stereo clips: {session}")
+        return found, extra
+
+    clips, unexpected = [], []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for found, extra in pool.map(clips_in, sorted(set(sessions))):
+            clips.extend(found)
+            unexpected.extend(extra)
+    if unexpected:
+        sample = ", ".join(sorted(unexpected)[:5])
+        raise ValueError("Unexpected directories under sessions: " + sample)
+    return sorted(set(clips)), sorted(skipped)
 
 
 def main():
@@ -87,13 +129,18 @@ def main():
         parser.error("batch-size and workers must be positive")
     if list(args.output_dir.glob("batch_*.csv")) or (args.output_dir / "inventory.json").exists():
         parser.error("Output already contains an inventory; use a new directory")
-    sessions, skipped = discover(
+    clips, skipped = discover(
         args.source, args.ks3_tool, args.ks3_config, args.workers)
-    batches = write_batches(args.output_dir, sessions, args.batch_size,
+    batches = write_batches(args.output_dir, clips, args.batch_size,
                             {"source": args.source.rstrip("/") + "/",
-                             "unit": "session directory",
+                             "unit": "stereo clip directory",
                              "skipped_prefixes": skipped})
-    print(f"Saved {len(sessions)} sessions in {len(batches)} batches -> {args.output_dir}")
+    inventory_path = args.output_dir / "inventory.json"
+    inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    inventory["total_clips"] = inventory.pop("total_sessions")
+    inventory["clips"] = inventory.pop("sessions")
+    inventory_path.write_text(json.dumps(inventory, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved {len(clips)} clips in {len(batches)} batches -> {args.output_dir}")
 
 
 if __name__ == "__main__":

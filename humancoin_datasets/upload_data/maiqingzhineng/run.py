@@ -1,7 +1,7 @@
 """Upload processed Maiqingzhineng clips grouped by area and common_task_name.
 
-``--batch-dir`` may be one ``stereo_1920x1200-*`` clip, one session directory,
-or a batch of session directories. Each clip is published at
+``--batch-dir`` may be one clip directory, or a batch whose children are
+``{session}_{clip}`` directories. Each clip is published at
 ``{destination}/l1_{area}_{task}_{width}x{height}_{fps}fps/{session}/{clip}/``.
 """
 
@@ -11,12 +11,13 @@ import math
 from pathlib import Path
 import re
 
-from humancoin_datasets.download_data.maiqingzhineng.inventory import SESSION_NAME
+from humancoin_datasets.download_data.maiqingzhineng.inventory import (
+    CLIP_NAME, SESSION_NAME, split_local_directory_name)
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
+from humancoin_datasets.annotation_tasks import sync_task
 
 
-CLIP_NAME = re.compile(r"stereo_1920x1200-[A-Za-z0-9][A-Za-z0-9-]*\Z")
 LABEL = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
 CAMERA = "observation.images.head_left_rectified"
 
@@ -44,6 +45,16 @@ def clip_directories(session):
     return sorted(clips)
 
 
+def dataset_identity(dataset):
+    flat = split_local_directory_name(dataset.name)
+    if flat:
+        return flat
+    session = dataset.parent.name
+    if CLIP_NAME.fullmatch(dataset.name) and SESSION_NAME.fullmatch(session):
+        return session, dataset.name
+    raise ValueError(f"Refusing to publish an unexpected dataset path: {dataset}")
+
+
 def datasets(batch):
     batch = Path(batch)
     if (batch / "meta/info.json").is_file():
@@ -55,9 +66,21 @@ def datasets(batch):
         if not clips:
             raise ValueError(f"Session contains no stereo clips: {batch}")
         return clips
+    flat, sessions = [], []
+    for path in sorted(batch.iterdir()):
+        if not path.is_dir() or path.name.startswith("."):
+            continue
+        if path.is_symlink():
+            raise ValueError(f"Dataset must not be a symlink: {path}")
+        if split_local_directory_name(path.name) and (path / "meta/info.json").is_file():
+            flat.append(path)
+        elif SESSION_NAME.fullmatch(path.name):
+            sessions.append(path)
+    if flat and sessions:
+        raise ValueError(f"Batch mixes flat clips and session directories: {batch}")
+    if flat:
+        return flat
     found = []
-    sessions = sorted(path for path in batch.iterdir()
-                      if path.is_dir() and SESSION_NAME.fullmatch(path.name))
     for session in sessions:
         clips = clip_directories(session)
         if not clips:
@@ -82,9 +105,7 @@ def plan(batch, destination):
                 raise ValueError(f"Invalid area or common_task_name in {annotation}")
         if not task.endswith("_task"):
             raise ValueError(f"Expected a common_task_name ending in _task: {annotation}")
-        session = dataset.parent.name
-        if not CLIP_NAME.fullmatch(dataset.name) or not SESSION_NAME.fullmatch(session):
-            raise ValueError(f"Refusing to publish an unexpected dataset path: {dataset}")
+        session, clip = dataset_identity(dataset)
         info = json.loads((dataset / "meta/info.json").read_text(encoding="utf-8"))
         camera = info["features"][CAMERA]
         shape = camera.get("shape", [])
@@ -96,7 +117,7 @@ def plan(batch, destination):
         height, width = shape[:2]
         group = f"l1_{area}_{task}_{width}x{height}_{fps:g}fps"
         items.append(dict(local=str(dataset), destination=destination + group + "/"
-                          + session + "/" + dataset.name + "/", info=info))
+                          + session + "/" + clip + "/", info=info))
     return items
 
 
@@ -122,6 +143,8 @@ def main(argv=None):
         local = Path(item["local"])
         result = dict(local=str(local), destination=item["destination"])
         try:
+            sync_task(local)
+            item["info"] = json.loads((local / "meta/info.json").read_text(encoding="utf-8"))
             validate_dataset_load(local, "HumanCOIN/" + local.name, item["info"])
             result.update(client.upload_directory(local, item["destination"], recursive_copy=True,
                                                   exclude=("annotation/argus",)))

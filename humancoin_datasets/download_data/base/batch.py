@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 
 from humancoin_datasets.download_data.base.run import read_batch
+from humancoin_datasets.download_data.maiqingzhineng.inventory import local_directory_name
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
 
 
@@ -49,7 +50,7 @@ def main(argv=None):
     for index, source in enumerate(paths, 1):
         print(f"[{index}/{len(paths)}] {source}", flush=True)
         try:
-            result = downloader.download(source)
+            result = downloader.download(source, name=local_directory_name(source))
             print(f"{'Reused' if result.reused else 'Downloaded'} {result.path}", flush=True)
         except (OSError, RuntimeError) as error:
             failed += 1
