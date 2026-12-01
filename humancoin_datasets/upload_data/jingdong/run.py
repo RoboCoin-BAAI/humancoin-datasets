@@ -42,9 +42,19 @@ def plan(batch, destination):
                 or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
             raise ValueError(f"Invalid rectified left video specification: {session}")
         height, width = shape[:2]
-        group = f"l1_{area}_{task}_{width}x{height}_{fps:g}fps"
+        views = sum(feature.get("dtype") == "video" for feature in info["features"].values())
+        name = labels.get("task_name")
+        if name is None:
+            name = "other_task"
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Invalid task_name in {annotation}")
+        name = re.sub(r"[\s-]+", "_", name.strip().lower())
+        if not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", name):
+            raise ValueError(f"Unsafe task_name for directory in {annotation}")
+        group = f"l1_{area}_{task}_{width}x{height}_{fps:g}fps_{views}views"
+        instance = f"l1_{area}_{name}_{session.name}"
         items.append(dict(local=str(session), destination=destination + group +
-                          "/" + session.name + "/", info=info))
+                          "/" + instance + "/", info=info))
     return items
 
 
