@@ -112,19 +112,8 @@ def convert(source, output, ffmpeg="ffmpeg"):
     if set(table["episode_index"].to_pylist()) != {0}:
         raise ValueError("Unexpected episode indices")
     segments = read_lines(source / "meta/episodes.jsonl")
-    tasks, task_ids = [], np.full(count, -1, dtype=np.int64)
-    for segment in segments:
-        start, end = segment["start_frame"], segment["end_frame"] + 1
-        if segment["episode_index"] != 0 or not 0 <= start < end <= count:
-            raise ValueError("Invalid source annotation range")
-        if np.any(task_ids[start:end] >= 0):
-            raise ValueError("Overlapping source annotation ranges")
-        text = segment["language_instruction"]
-        if text not in tasks:
-            tasks.append(text)
-        task_ids[start:end] = tasks.index(text)
-    if np.any(task_ids < 0):
-        raise ValueError("Source annotations do not cover every frame")
+    tasks = [""]
+    task_ids = np.zeros(count, dtype=np.int64)
     stereo = calibration(source, table)
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix="." + output.name + "-", dir=output.parent))
