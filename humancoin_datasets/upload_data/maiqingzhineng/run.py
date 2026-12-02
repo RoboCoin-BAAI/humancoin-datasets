@@ -17,7 +17,7 @@ import re
 from humancoin_datasets.download_data.maiqingzhineng.inventory import (
     CLIP_NAME, SESSION_NAME, split_local_directory_name)
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
+from humancoin_datasets.upload_data.maiqingzhineng.check_load import validate_dataset_load
 from humancoin_datasets.annotation_tasks import sync_task
 
 

@@ -99,7 +99,7 @@ def cleanup_clip(raw, converted, args, record, record_path):
 
 
 def run_logged_stage(stage, args, raw, converted, stream):
-    from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
+    from humancoin_datasets.upload_data.maiqingzhineng.check_load import validate_dataset_load
 
     name = raw.name
     if stage == "convert":
