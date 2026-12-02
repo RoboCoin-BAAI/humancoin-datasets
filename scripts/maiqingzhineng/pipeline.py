@@ -108,8 +108,7 @@ def run_logged_stage(stage, args, raw, converted, stream):
             return None
         print(f"{name}: convert", file=stream, flush=True)
         command([args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/maiqingzhineng/convert_maiqingzhineng.py",
-                 "--source", raw, "--output-dir", converted, "--ffprobe", args.ffprobe,
-                 "--ffmpeg", args.ffmpeg], stream)
+                 "--source", raw, "--output-dir", converted, "--ffprobe", args.ffprobe], stream)
         return None
     if stage == "load":
         print(f"{name}: load", file=stream, flush=True)
@@ -229,7 +228,6 @@ def main(argv=None):
     parser.add_argument("--ks3-config", type=Path, default=default_config())
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--ffprobe", default="ffprobe")
-    parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=64)

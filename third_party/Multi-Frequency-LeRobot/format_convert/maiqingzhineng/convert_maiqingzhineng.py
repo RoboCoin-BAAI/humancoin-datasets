@@ -22,6 +22,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -302,20 +303,6 @@ def integer_fps(value):
     return int(fps)
 
 
-def publish_constant_rate(source, target, fps, ffmpeg):
-    """Copy one video and place frame N at N/fps seconds, without re-encoding."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(source),
-         "-map", "0:v:0", "-c", "copy", "-an",
-         "-bsf:v", f"setts=ts=N/{int(fps)}/TB",
-         "-video_track_timescale", str(int(fps) * 1000),
-         str(target)],
-        capture_output=True, text=True, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"ffmpeg failed for {source}")
-
-
 def video_description(path, ffprobe):
     result = subprocess.run(
         [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_frames",
@@ -388,7 +375,7 @@ def require_provider_rectified(cameras):
             raise ValueError(f"{eye} camera still carries distortion parameters")
 
 
-def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
+def convert(clip, output, ffprobe="ffprobe"):
     clip, output = Path(clip).resolve(), Path(output).resolve()
     if clip == output or clip in output.parents or output in clip.parents:
         raise ValueError("Source and output directories must be disjoint")
@@ -397,11 +384,12 @@ def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
     recording = load_clip(clip)
     ee_duplicates = validate_geometry(recording)
     info = recording["info"]
-    info["fps"] = integer_fps(info.get("fps"))
+    measured_fps = float(info.get("fps"))
+    info["fps"] = integer_fps(measured_fps)
     cameras = json.loads((recording["dataset"] / "cameras.json").read_text(encoding="utf-8"))
     require_provider_rectified(cameras)
     count = recording["count"]
-    timestamps = np.arange(count, dtype=np.float64) / info["fps"]
+    timestamps = recording["timestamps"]
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix="." + output.name + "-", dir=output.parent))
     try:
@@ -413,7 +401,7 @@ def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             target = stage / layout.DEFAULT_VIDEO_PATH.format(
                 episode_chunk=0, episode_index=0, video_key=key)
             target.parent.mkdir(parents=True, exist_ok=True)
-            publish_constant_rate(recording["videos"][eye], target, info["fps"], ffmpeg)
+            shutil.copyfile(recording["videos"][eye], target)
             probed[eye] = video_description(target, ffprobe)
             if probed[eye]["frames"] != count:
                 raise ValueError(f"{eye} video has {probed[eye]['frames']} frames, data has {count}")
@@ -421,7 +409,10 @@ def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             feature = copy.deepcopy(info["features"][source_key])
             if feature.get("shape") != [probed[eye]["height"], probed[eye]["width"], 3]:
                 raise ValueError(f"{eye} video resolution does not match the dataset feature")
-            feature["fps"] = info["fps"]
+            camera_fps = feature.get("fps", measured_fps)
+            if type(camera_fps) not in (int, float) or not math.isfinite(camera_fps) or camera_fps < 1:
+                raise ValueError(f"{eye} camera fps is invalid: {camera_fps}")
+            feature["fps"] = float(camera_fps)
             feature["info"] = feature.pop("video_info", {})
             feature["info"].update({"video.codec": probed[eye]["codec"], "video.pix_fmt": probed[eye]["pix_fmt"]})
             pq.write_table(pa.table({"timestamp": pa.array(timestamps),
@@ -453,7 +444,7 @@ def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             if values.shape[1] != len(names):
                 raise ValueError(f"Name count does not match {key}")
             write_numeric(data / (key + ".parquet"), timestamps, values, names)
-            features[key] = dict(dtype=str(values.dtype), shape=[len(names)], names=names, fps=info["fps"], **extra)
+            features[key] = dict(dtype=str(values.dtype), shape=[len(names)], names=names, fps=measured_fps, **extra)
             stats[key] = stats_of(values, count)
 
         index = dict(timestamp=pa.array(timestamps), episode_index=pa.array(np.zeros(count, dtype=np.int64)),
@@ -472,7 +463,7 @@ def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             json.dumps(dict(task_index=0, task=""), ensure_ascii=False) + "\n", encoding="utf-8")
         (stage / "meta/episodes_stats.jsonl").write_text(
             json.dumps(dict(episode_index=0, stats=jsonable(stats)), allow_nan=False) + "\n", encoding="utf-8")
-        segments = task_segments(recording["task_ids"], timestamps, recording["tasks"], info["fps"])
+        segments = task_segments(recording["task_ids"], timestamps, recording["tasks"], measured_fps)
         write_json(stage / "annotation/raw_episode_000000_structured.json",
                    structured_annotation(clip, recording["dataset"], output, segments, timestamps))
         translation = np.asarray(cameras["T_left_right"], dtype=float)[:3, 3]
@@ -494,7 +485,7 @@ def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             manifest["videos"][eye] = dict(
                 path=str(output / layout.DEFAULT_VIDEO_PATH.format(
                     episode_chunk=0, episode_index=0, video_key=key)),
-                fps=info["fps"], width=probed[eye]["width"], height=probed[eye]["height"],
+                fps=features[key]["fps"], width=probed[eye]["width"], height=probed[eye]["height"],
                 frame_count=count, codec=probed[eye]["codec"])
         write_json(stage / "calibrations/dataset_manifest.json", manifest)
         write_json(stage / "calibrations/cameras.json", cameras)
@@ -536,7 +527,6 @@ def main():
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--ffprobe", default="ffprobe")
-    parser.add_argument("--ffmpeg", default="ffmpeg")
     args = parser.parse_args()
     jobs = conversion_jobs(args.source.resolve())
     single = len(jobs) == 1 and jobs[0][1] is None
@@ -544,7 +534,7 @@ def main():
     for clip, relative in jobs:
         output = args.output_dir if relative is None else args.output_dir / relative
         try:
-            print(json.dumps(convert(clip, output, args.ffprobe, args.ffmpeg), ensure_ascii=False), flush=True)
+            print(json.dumps(convert(clip, output, args.ffprobe), ensure_ascii=False), flush=True)
         except Exception as error:
             failed += 1
             print(f"Failed {clip}: {error}", file=sys.stderr, flush=True)
