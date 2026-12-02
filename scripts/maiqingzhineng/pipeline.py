@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO))
 
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.base.run import read_batch
+from humancoin_datasets.download_data.maiqingzhineng.download import download_clip
 from humancoin_datasets.download_data.maiqingzhineng.inventory import (
     CLIP_NAME, SESSION_NAME, local_directory_name)
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
@@ -180,7 +181,7 @@ def process_clip(uri, args, client, report):
         log = report / (name + "_" + stage + ".log")
         try:
             if stage == "download":
-                downloader.download(uri, name=local_name)
+                download_clip(uri, downloader, client)
             elif stage == "upload":
                 sync_task(converted)
                 destination = upload_plan(converted, args.destination)[0]["destination"]

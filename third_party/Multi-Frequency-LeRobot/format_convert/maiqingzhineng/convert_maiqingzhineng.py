@@ -296,6 +296,14 @@ def validate_geometry(clip):
     return {eye: bool(np.allclose(clip[f"{eye}_ee"], clip[f"{eye}_wrist"], atol=1e-5)) for eye in EYES}
 
 
+def integer_fps(value):
+    """Drop the fractional part of a measured rate such as 30.0115."""
+    fps = float(value)
+    if fps != fps or fps in (float("inf"), float("-inf")) or fps < 1:
+        raise ValueError(f"Invalid fps: {value}")
+    return int(fps)
+
+
 def video_description(path, ffprobe):
     result = subprocess.run(
         [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_frames",
@@ -424,6 +432,7 @@ def convert(clip, output, ffprobe="ffprobe"):
     recording = load_clip(clip)
     ee_duplicates = validate_geometry(recording)
     info = recording["info"]
+    info["fps"] = integer_fps(info.get("fps"))
     cameras = json.loads((recording["dataset"] / "cameras.json").read_text(encoding="utf-8"))
     require_provider_rectified(cameras)
     count = recording["count"]

@@ -24,6 +24,8 @@ TASK_NAME = re.compile(r".+__[0-9a-fA-F]{8}\Z")
 SESSION_NAME = re.compile(
     r"OE\d+_\d+_\d+__D_\d+_[0-9a-fA-F]+__[0-9a-fA-F]{8}\Z")
 CLIP_NAME = re.compile(r"stereo_1920x1200-[A-Za-z0-9][A-Za-z0-9-]*\Z")
+CLIP_PREFIX = "stereo_1920x1200-"
+SIDE_BY_SIDE_PREFIX = "stereo_3840x1200-"
 IGNORED_DIRECTORIES = {"@eaDir"}
 
 
@@ -36,6 +38,24 @@ def local_directory_name(uri):
     if SESSION_NAME.fullmatch(session) and CLIP_NAME.fullmatch(clip):
         return session + "_" + clip
     return None
+
+
+def side_by_side_name(clip):
+    """``stereo_1920x1200-0`` pairs with ``stereo_3840x1200-0.mp4``."""
+    if not CLIP_NAME.fullmatch(clip):
+        return None
+    return SIDE_BY_SIDE_PREFIX + clip[len(CLIP_PREFIX):] + ".mp4"
+
+
+def side_by_side_uri(clip_uri):
+    """Sibling side-by-side video next to a clip directory URI."""
+    parts = clip_uri.rstrip("/").split("/")
+    if not parts:
+        return None
+    name = side_by_side_name(parts[-1])
+    if name is None:
+        return None
+    return "/".join(parts[:-1]) + "/" + name
 
 
 def split_local_directory_name(name):

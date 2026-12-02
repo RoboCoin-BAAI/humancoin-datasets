@@ -7,11 +7,13 @@
   --csv-dir "$HOME/data/maiqingzhineng/batches" \
   --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/
 
-  # 按batch下载。本地直接落在 batch_0000001/{session}_{clip}/
-  python -m humancoin_datasets.download_data.base.batch \
+  # 按batch下载。每个 stereo_1920x1200-* 同时带上配对的 stereo_3840x1200-*.mp4
+  python -m humancoin_datasets.download_data.maiqingzhineng.download \
   --source ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/ \
   --batch-id 1 \
-  --output-dir "$HOME/data/maiqingzhineng"
+  --output-dir "$HOME/data/maiqingzhineng" \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
 
   # 转化。输出目录使用同样的 {session}_{clip} 文件夹名
   python third_party/Multi-Frequency-LeRobot/format_convert/maiqingzhineng/convert_maiqingzhineng.py \
