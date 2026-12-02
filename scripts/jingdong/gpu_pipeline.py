@@ -124,7 +124,7 @@ def main():
     p.add_argument('--depth-preset', default='medium')
     p.add_argument('--encode-threads', type=int, default=8)
     p.add_argument('--cpu-threads', type=int, default=2)
-    model = Path('/share/project/liuyou/humancoin/code')
+    model = REPO / 'third_party'
     p.add_argument('--depth-model-root', type=Path, default=model / 'Fast-FoundationStereo')
     p.add_argument('--depth-ckpt', type=Path, default=model / 'Fast-FoundationStereo/weights/23-36-37/model_best_bp2_serialize.pth')
     p.add_argument('--hand-model-root', type=Path, default=model / 'ego_hands_pose/video_reconstruction')
