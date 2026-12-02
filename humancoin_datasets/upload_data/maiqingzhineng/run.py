@@ -2,8 +2,9 @@
 
 ``--batch-dir`` may be one clip directory, or a batch whose children are
 ``{session}_{clip}`` directories. Each clip is published at
-``{destination}/l1_{area}_{task}_{width}x{height}_{fps}fps/{session}/{clip}/``.
+``{destination}/l1_{area}_{task}_{width}x{height}_{fps}fps/{session}_{clip}/``.
 The ``fps`` in that directory is the top-level integer in ``meta/info.json``.
+The clip directory is one flat folder, not ``{session}/{clip}``.
 """
 
 import argparse
@@ -127,7 +128,7 @@ def plan(batch, destination):
         height, width = shape[:2]
         group = f"l1_{area}_{task}_{width}x{height}_{published_fps(info)}fps"
         items.append(dict(local=str(dataset), destination=destination + group + "/"
-                          + session + "/" + clip + "/", info=info))
+                          + session + "_" + clip + "/", info=info))
     return items
 
 
