@@ -117,7 +117,8 @@ def main(argv=None):
     def lane(index):
         failed = 0
         for session in sessions[index::len(devices)]:
-            log = session / "annotation/lerobot_fast_foundation_depth.log"
+            from humancoin_datasets.lerobot_fast_foundation_depth.base.throughput import external_log
+            log = external_log(session, "lerobot_fast_foundation_depth.log")
             log.parent.mkdir(parents=True, exist_ok=True)
             command = [sys.executable, str(Path(__file__).resolve()), "--worker", "--depth-format", "files", "--source", str(session),
                        "--config", str(args.config.resolve()), "--start", str(args.start), "--num-frames", args.num_frames]
