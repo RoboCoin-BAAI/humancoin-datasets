@@ -32,7 +32,7 @@ def main(argv=None):
     p.add_argument("--cpu-threads", type=int, default=2, help="CPU and decode threads per GPU worker")
     p.add_argument("--depth-format", choices=("files", "hevc12"), default="hevc12")
     p.add_argument("--ffmpeg", default="ffmpeg")
-    p.add_argument("--hevc12-preset", default="slow")
+    p.add_argument("--hevc12-preset", default="medium")
     p.add_argument("--encode-threads", type=int, default=2)
     p.add_argument("--save-vis", action=argparse.BooleanOptionalAction, default=False,
                    help="Enable preview video explicitly (default: disabled); overrides YAML")
@@ -168,7 +168,7 @@ if __name__ == "__main__":
   --num-frames auto \
   --depth-format hevc12 \
   --ffmpeg /share/project/liuyou/humancoin/envs/ego/bin/ffmpeg \
-  --hevc12-preset slow \
+  --hevc12-preset medium \
   --encode-threads 2
 
 
@@ -182,7 +182,7 @@ if __name__ == "__main__":
   --num-frames auto \
   --depth-format hevc12 \
   --ffmpeg /share/project/liuyou/humancoin/envs/ego/bin/ffmpeg \
-  --hevc12-preset slow \
+  --hevc12-preset medium \
   --encode-threads 2
 
 /share/project/liuyou/humancoin/envs/ego/bin/python \
@@ -195,10 +195,10 @@ if __name__ == "__main__":
   --num-frames auto \
   --depth-format hevc12 \
   --ffmpeg /share/project/liuyou/humancoin/envs/ego/bin/ffmpeg \
-  --hevc12-preset slow \
+  --hevc12-preset medium \
   --encode-threads 2 \
   --save-vis \
   --preview-every-n-frames 1
 
- /share/project/liuyou/humancoin/envs/ego/bin/python   /share/project/liuyou/humancoin/code/roboego-hand-vis/humancoin_datasets/lerobot_fast_foundation_depth/L1/run.py   --source /share/project/liuyou/humancoin/data/L1_lerobot/batch_0000001/cp_0001_session_20261009_172052   --model-root /share/project/liuyou/humancoin/code/Fast-FoundationStereo   --ckpt /share/project/liuyou/humancoin/code/Fast-FoundationStereo/weights/model_best_bp2_serialize.pth   --engine throughput   --gpus 0   --num-frames auto   --right-frame-offset -1   --depth-format hevc12   --ffmpeg /share/project/liuyou/humancoin/envs/ego/bin/ffmpeg   --hevc12-preset slow   --encode-threads 2   --save-vis   --preview-every-n-frames 1
+ /share/project/liuyou/humancoin/envs/ego/bin/python   /share/project/liuyou/humancoin/code/roboego-hand-vis/humancoin_datasets/lerobot_fast_foundation_depth/L1/run.py   --source /share/project/liuyou/humancoin/data/L1_lerobot/batch_0000001/cp_0001_session_20261009_172052   --model-root /share/project/liuyou/humancoin/code/Fast-FoundationStereo   --ckpt /share/project/liuyou/humancoin/code/Fast-FoundationStereo/weights/model_best_bp2_serialize.pth   --engine throughput   --gpus 0   --num-frames auto   --right-frame-offset -1   --depth-format hevc12   --ffmpeg /share/project/liuyou/humancoin/envs/ego/bin/ffmpeg   --hevc12-preset medium   --encode-threads 2   --save-vis   --preview-every-n-frames 1
 '''
