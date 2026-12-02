@@ -97,6 +97,10 @@ def main(argv=None):
     for row in rows:
         session = root / args.batch_id / row['local_name']
         result = dict(row, local_path=str(session))
+        if not session.exists() and (row['original_path'], row['final_path']) in published:
+            result.update(status='done', reused=True, cleanup='done')
+            results.append(result)
+            continue
         per_item = report_dir / row['local_name']
         per_item.mkdir(exist_ok=True)
         try:
