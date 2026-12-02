@@ -970,7 +970,7 @@ def print_discovery(batch: str, episodes: list[dict], pending: list[dict],
         f'{batch}: episode {len(episodes)}，待预测 {len(pending)}'
         f'（全量 {full_n}，补末窗 {fill_n}），'
         f'已对齐跳过 {already}，无矫正视频 {len(skipped)}，'
-        f'其中 status 不是 done 但仍预测 {status_not_done}',
+        f'legacy status missing/non-done: {status_not_done} (input layout verified; prediction enabled)',
         flush=True)
     if skipped:
         shown = ', '.join(item['session'] for item in skipped[:8])
