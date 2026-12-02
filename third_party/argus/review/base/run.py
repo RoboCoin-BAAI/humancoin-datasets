@@ -79,6 +79,7 @@ def execute(item):
     with job_lock(job.with_name(job.name + '.adapter')):
         if output.exists() and '--force' not in item['command']:
             validate(json.loads(output.read_text(encoding='utf-8')), standard=standard)
+            sync_dataset_task(item)
             return dict(status='done', output=str(output), reused=True)
         # Fail on missing schema dependencies before making model calls.
         from jsonschema import Draft202012Validator
@@ -102,11 +103,29 @@ def execute(item):
         finish_claim(output, data)
         if json.loads(output.read_text(encoding='utf-8')) != data:
             raise ValueError('Published output verification failed; work retained')
+        sync_dataset_task(item)
         if not item['keep_work']:
             if job.is_symlink() or job.resolve().parent != expected:
                 raise ValueError('Unsafe cleanup target')
             shutil.rmtree(job)
         return dict(status='done', output=str(output), work_deleted=not item['keep_work'])
+
+
+def sync_dataset_task(item):
+    """Write the episode task when annotating a single-episode HumanCOIN dataset."""
+    output = Path(item['output']).resolve()
+    dataset = output.parent.parent
+    info = dataset / 'meta/info.json'
+    if (output.parent.name != 'annotation'
+            or output.name != 'episode_000000_structured.json'
+            or not info.is_file()
+            or not Path(item['video']).resolve().is_relative_to(dataset / 'videos')):
+        return
+    if json.loads(info.read_text(encoding='utf-8')).get('total_episodes') != 1:
+        raise ValueError('Automatic task writeback requires a single-episode dataset')
+    sys.path.insert(0, str(ROOT.parent.parent))
+    from humancoin_datasets.annotation_tasks import sync_task
+    sync_task(dataset)
 
 
 def main(argv=None):
