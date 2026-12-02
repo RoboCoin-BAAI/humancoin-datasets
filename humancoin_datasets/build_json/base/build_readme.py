@@ -132,8 +132,7 @@ def build(session, level='L1'):
     def add(group, stream):
         modalities.setdefault(group, {'streams': []})['streams'].append(stream)
     groups = {
-        'hand_point': lambda k: re.fullmatch(
-            r'observation\.(?:(?:raw_)?hand_(?:left|right)_points|(?:left|right)_hand_(?:skeleton_)?points)', k),
+        'hand_point': lambda k: re.fullmatch(r'observation\.(?:raw_)?hand_(?:left|right)_points', k),
         'head_pose': lambda k: k in ('observation.head_pose', 'observation.relative_head_pose'),
         'camera_pose': lambda k: k == 'observation.camera_pose' or re.search(r'_camera(?:_(?:\d+|[lr]d[lr]))?_pose$', k),
         'eye_gaze': lambda k: 'gaze' in k,

@@ -20,7 +20,6 @@ else:
 
 PROJECT_CONFIG = Path(__file__).resolve().parent / 'config' / 'project.json'
 INDEX_FEATURES = {'timestamp', 'frame_index', 'episode_index', 'index', 'task_index'}
-HAND_FEATURE_PATTERN = re.compile(r'^observation\.(?:(?:raw_)?hand_|(?:left|right)_hand_(?:skeleton_)?points$)')
 PORTAL_METADATA = 'portal.yaml'
 COLLECTION_DOCUMENTS = {'README.md', PORTAL_METADATA}
 
@@ -279,7 +278,7 @@ def render_l1_documents(folder, project, namespace='HumanCOIN', allow=None, igno
     keys = ' '.join(features).lower()
     modalities = [label for label, present in (
         ('RGB', any(ft.get('dtype') == 'video' and 'depth' not in key for key, ft in features.items())),
-        ('Depth', 'depth' in keys), ('Hand Pose', any(HAND_FEATURE_PATTERN.match(key) for key in features)),
+        ('Depth', 'depth' in keys), ('Hand Pose', any(key.startswith(('observation.hand_', 'observation.raw_hand_')) for key in features)),
         ('Body Pose', 'body_pose' in keys), ('Gaze', 'gaze' in keys),
         ('Eye Camera', 'eye_rgb' in keys), ('EMG', 'emg' in keys), ('EEG', 'eeg' in keys),
         ('Manus', description.get('hand_capture_type') == 'glove' or 'observation.hand_skeleton' in features),
@@ -334,7 +333,7 @@ def render_l1_documents(folder, project, namespace='HumanCOIN', allow=None, igno
     for key, ft in features.items():
         if key in INDEX_FEATURES or key.startswith('observation.bad_frame_'):
             continue
-        supported = (ft.get('dtype') == 'video' or HAND_FEATURE_PATTERN.match(key)
+        supported = (ft.get('dtype') == 'video' or key.startswith(('observation.hand_', 'observation.raw_hand_'))
                      or key in ('observation.head_pose', 'observation.relative_head_pose', 'observation.body_pose', 'observation.upper_body_pose', 'observation.lower_body_pose')
                      or key == 'observation.camera_pose' or re.search(r'_camera(?:_(?:\d+|[lr]d[lr]))?_pose$', key)
                      or 'gaze' in key or 'imu' in key)

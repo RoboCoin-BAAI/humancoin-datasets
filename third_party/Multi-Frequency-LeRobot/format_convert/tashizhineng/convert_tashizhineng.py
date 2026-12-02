@@ -8,12 +8,17 @@ import logging
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 
 import cv2
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+from format_convert.field_naming import HAND_LANDMARK_NAMES
 
 
 CHEST = {
@@ -36,11 +41,11 @@ MASTER_SCHEMA = pa.schema([
 ])
 IMAGE_DIMENSIONS = ["height", "width", "channels"]
 POSE_DIMENSIONS = ["x", "y", "z", "qx", "qy", "qz", "qw"]
-HAND_POINTS = ["base"] + [
+HAND_POINTS = dict(zip(HAND_LANDMARK_NAMES, ["base"] + [
     f"{finger}{joint}"
     for finger in ("thumb", "index", "middle", "ring", "pinky")
     for joint in ("1", "2", "3", "_tip")
-]
+], strict=True))
 VIDEO_PATH = "videos/chunk-000/{key}/episode_000000.mp4"
 EPISODE_PATH = "data/chunk-000/episode_000000"
 INFO_FIELDS = (
@@ -119,15 +124,15 @@ def write_observations(data, table, state_names, timeline, features, fps):
             "rectification_transform_applied": False,
         })
 
-    dimensions = [(point, axis) for point in HAND_POINTS for axis in "xyz"]
-    names = [f"{point}_{axis}" for point, axis in dimensions]
+    dimensions = [(name, source, axis) for name, source in HAND_POINTS.items() for axis in "xyz"]
+    names = [f"{name}_{axis}" for name, _, axis in dimensions]
     for side in ("left", "right"):
-        columns = [f"{side}_skeleton.{point}.{axis}" for point, axis in dimensions]
+        columns = [f"{side}_skeleton.{source}.{axis}" for _, source, axis in dimensions]
         groups[f"observation.{side}_hand_points"] = (columns, names, {
             "coordinate_frame": f"source_{side}_hand_local",
             "coordinate_unit": "unverified",
             "producer": "tashizhineng",
-            "point_order": HAND_POINTS,
+            "point_order": HAND_LANDMARK_NAMES,
         })
 
     stats = {}

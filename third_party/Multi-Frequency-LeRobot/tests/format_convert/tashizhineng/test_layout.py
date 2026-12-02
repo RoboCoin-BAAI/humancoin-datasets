@@ -15,7 +15,7 @@ def test_convert_exports_only_declared_streams(tmp_path, monkeypatch):
     cameras = {**converter.CHEST, **converter.WRIST_VIDEOS}
     dimensions = [f"{camera}.{axis}" for camera in cameras for axis in converter.POSE_DIMENSIONS]
     dimensions += [f"{side}_skeleton.{point}.{axis}" for side in ("left", "right")
-                   for point in ["palm", *converter.HAND_POINTS] for axis in "xyz"]
+                   for point in ["palm", *converter.HAND_POINTS.values()] for axis in "xyz"]
     vectors = pa.array([list(range(len(dimensions)))], type=pa.list_(pa.float64(), len(dimensions)))
     features = {key: {"shape": [1]} for key in converter.MASTER_SCHEMA.names}
     features.update({camera: {"shape": [1536, 1920, 3]} for camera in cameras})
@@ -62,4 +62,4 @@ def test_convert_exports_only_declared_streams(tmp_path, monkeypatch):
     assert set(stats) == poses | hands
     hand = pq.read_table(data / "observation.left_hand_points.parquet")
     assert len(hand.column_names) == 65 and "palm_x" not in hand.column_names
-    assert hand["base_x"].to_pylist() == [dimensions.index("left_skeleton.base.x")]
+    assert hand["wrist_x"].to_pylist() == [dimensions.index("left_skeleton.base.x")]

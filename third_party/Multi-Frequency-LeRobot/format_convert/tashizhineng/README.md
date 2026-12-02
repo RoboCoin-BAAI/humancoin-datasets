@@ -77,7 +77,7 @@ worldcode_Hsuit-Z-013512E5_2026-08-21-18-23-29_0_vlta_reorg_sample_1-0/
 | `rdl_hand_fisheye` | `observation.images.right_wrist_camera_rdl_video` | `observation.right_wrist_camera_rdl_pose` |
 | `rdr_hand_fisheye` | `observation.images.right_wrist_camera_rdr_video` | `observation.right_wrist_camera_rdr_pose` |
 
-每条样例在 `data/chunk-000/episode_000000/` 下分别生成 `observation.left_hand_points.parquet` 和 `observation.right_hand_points.parquet`。每行先写 `timestamp`、`episode_index`，再写 21 个点的 `x, y, z`，共 63 个坐标值。点序为 `base`，然后是拇指、食指、中指、无名指、小指，每指依次保留 3 个源关节点和 1 个指尖点。`meta/info.json` 记录点序、数据来源、手部局部参考系及单位确认状态。
+每条样例在 `data/chunk-000/episode_000000/` 下分别生成 `observation.left_hand_points.parquet` 和 `observation.right_hand_points.parquet`。每行先写 `timestamp`、`episode_index`，再写 21 个点的 `x, y, z`，共 63 个坐标值。点序和维度名沿用 `format_convert/field_naming.py` 的 `HAND_LANDMARK_NAMES`：`wrist, thumbCMC, thumbMCP, thumbIP, thumbTip, indexMCP, ...`，坐标为按点排列的 `wrist_x, wrist_y, wrist_z, thumbCMC_x, ...`。源数据的 `base/thumb1..3/thumb_tip` 等骨架点位依次映射到上述规范名称，多余的 `palm` 点丢弃。`meta/info.json` 记录点序、数据来源、手部局部参考系及单位确认状态。
 
 运行日志自动写到 `~/logs/tashizhineng-convert-*.log`，开发机以 `root` 运行时实际路径为 `/root/logs/`。单条失败后继续处理其他样例，日志末尾给出成功和失败数。已有样例输出会被拒绝覆盖。如果要重跑失败项，可以单独指定该条输入和对应的输出目录。
 
