@@ -7,8 +7,8 @@ for one clip:
 download, convert, load, quality, annotate, upload.
 
 ``quality`` is recorded as not configured. Upload groups the clip by area,
-common task, resolution, camera fps and view count, then removes that clip's
-local data only after its upload has been size-checked.
+common task, resolution, the top-level integer fps and view count, then
+removes that clip's local data only after its upload has been size-checked.
 """
 
 import argparse
