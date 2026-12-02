@@ -1,0 +1,102 @@
+"""Resident calibrated hand inference followed by wrist-depth anchoring."""
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+
+from humancoin_datasets.lerobot_headband_integrity.L1.run import discover
+from humancoin_datasets.lerobot_fast_foundation_depth.base.compute import episode_inputs
+from humancoin_datasets.lerobot_hand_pose.compute import validate_prediction
+from humancoin_datasets.upload_data.ks3 import atomic_json
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source', required=True, type=Path)
+    parser.add_argument('--model-root', required=True, type=Path)
+    parser.add_argument('--camera', default='head_left_rectified')
+    parser.add_argument('--right-camera', default='head_right_rectified')
+    parser.add_argument('--precision', choices=['auto', 'bf16', 'fp8'], default='auto')
+    parser.add_argument('--window-batch-size', type=int, default=1)
+    parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--ffmpeg', default='ffmpeg')
+    parser.add_argument('--dry-run', action='store_true')
+    args = parser.parse_args(argv)
+    if args.window_batch_size < 1:
+        parser.error('window-batch-size must be positive')
+    sessions = discover(args.source)
+    if not sessions:
+        parser.error('No datasets with meta/info.json')
+    predictor = None
+    failed = 0
+    cameras = dict(left=args.camera, right=args.right_camera)
+    for session in sessions:
+        for episode in sorted((session / 'data').glob('chunk-*/episode_*')):
+            try:
+                inputs = episode_inputs(session, episode, camera_names=cameras)
+                intr = inputs['manifest']['intrinsics']['left']
+                k = [[intr['fx'], 0, intr['cx']], [0, intr['fy'], intr['cy']], [0, 0, 1]]
+                depth = inputs['video_output'] / 'lerobot_depth.json'
+                report = json.loads(depth.read_text(encoding='utf-8'))
+                if report.get('camera_feature') != inputs['timestamps'].stem:
+                    raise ValueError('Depth and hand camera mismatch')
+                import pyarrow.parquet as pq
+                count = pq.read_metadata(inputs['timestamps']).num_rows
+                if report.get('processed_frames') != list(range(count)):
+                    raise ValueError('Full-frame depth required before hand inference')
+                if args.dry_run:
+                    print(json.dumps(dict(session=str(session), episode=str(episode), intrinsics=k)), flush=True)
+                    continue
+                if predictor is None:
+                    sys.path.insert(0, str(args.model_root.resolve()))
+                    from runtime.pipeline import Predictor
+                    predictor = Predictor(device=args.device, precision=args.precision)
+                    predictor.config['window_batch_size'] = args.window_batch_size
+                from .fusion import export_hand_points
+                from humancoin_datasets.lerobot_stereo_rectification.L1.compute import publish_files
+                with tempfile.TemporaryDirectory(prefix='humancoin-hand-') as temporary:
+                    stage = Path(temporary)
+                    relative = Path('hand') / episode.parent.name / episode.name
+                    raw = stage / relative
+                    predictor.run(Path(inputs['manifest']['videos']['left']['path']), raw,
+                                  resize_mode='long_edge_pad', max_frames=0, render_overlay=False,
+                                  geometry_intrinsics=k)
+                    validate_prediction(raw, inputs['timestamps'])
+                    metadata = json.loads((raw / 'metadata.json').read_text())
+                    if metadata.get('decoder_and_pnp_use_calibration') is not True:
+                        raise ValueError('Model did not confirm calibrated geometry')
+                    import numpy as np
+                    supplied = np.asarray(metadata.get('geometry_intrinsics_source'))
+                    if supplied.shape != (3, 3) or not np.allclose(supplied, k):
+                        raise ValueError('Model output intrinsics differ from rectified left calibration')
+                    target = stage / episode.relative_to(session)
+                    valid = export_hand_points(raw / 'prediction.npz', episode, k,
+                                               camera=inputs['timestamps'].stem, destination=target,
+                                               ffmpeg=args.ffmpeg)
+                    info = json.loads((session / 'meta/info.json').read_text())
+                    from .fusion import COLUMNS
+                    for side in ('left', 'right'):
+                        feature = dict(dtype='float32', shape=[63], names=COLUMNS,
+                                       coordinate_frame=inputs['timestamps'].stem, unit='meter',
+                                       method='calibrated_model_depth_wrist_translation')
+                        camera_info = info['features'][inputs['timestamps'].stem]
+                        for key in ('fps', 'tolerance_s', 'window'):
+                            if key in camera_info:
+                                feature[key] = camera_info[key]
+                        info['features'][f'observation.hand_{side}_points'] = feature
+                    atomic_json(stage / 'meta/info.json', info)
+                    atomic_json(raw / 'depth_alignment.json', dict(
+                        intrinsics=k, depth_metadata=str(depth), valid_hand_frames=valid,
+                        method='wrist_depth_translation', invalid_policy='null',
+                        depth_range_m=[0.15, 2], max_wrist_depth_difference_m=0.25))
+                    publish_files(stage, session, staging_base=stage.parent)
+                print(json.dumps(dict(session=str(session), episode=str(episode), status='done', valid_hand_frames=valid)), flush=True)
+            except Exception as error:
+                failed += 1
+                print(json.dumps(dict(session=str(session), episode=str(episode), status='failed', error=str(error))), flush=True)
+    return int(bool(failed))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

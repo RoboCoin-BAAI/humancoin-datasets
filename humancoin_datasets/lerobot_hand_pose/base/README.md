@@ -1,0 +1,37 @@
+# Calibrated hand estimation and depth anchoring
+
+Run with the hand model's Python environment:
+
+```bash
+python -m humancoin_datasets.lerobot_hand_pose.base.run \
+  --source "$HOME/data/jingdong_gpu/batch_0000001" \
+  --model-root third_party/ego_hands_pose/video_reconstruction \
+  --device cuda:0 --window-batch-size 1 --ffmpeg /opt/ego/bin/ffmpeg
+```
+
+`--dry-run` validates inputs without loading the model. Defaults use
+`head_left_rectified` and `head_right_rectified`; other camera names can be
+specified using `--camera` and `--right-camera`.
+
+The model is loaded once per invocation. Original-video intrinsics from the
+rectified manifest are passed as `geometry_intrinsics`, not visualization-only
+intrinsics. The model handles canvas resize/padding. Published metadata must
+confirm use of the same calibration. Depth must cover every source frame.
+
+The wrist is projected using the rectified intrinsics. The median valid depth
+in an 11x11 neighbourhood anchors a translation of all 21 joints; it does not
+rescale the hand or alter joint articulation. Current gates require depth
+0.15–2 m, at least 25 samples, 10th-to-90th percentile spread <= 0.06 m and
+wrist depth disagreement <= 0.25 m. Absent hands or rejected anchors produce
+null coordinates. These are heuristic gates, not a verified accuracy guarantee.
+
+Raw `prediction.npz` and model metadata are retained in
+`hand/chunk-XXX/episode_XXXXXX/`. Corrected points are published as
+`observation.hand_left_points.parquet` and `observation.hand_right_points.parquet`
+under the episode's data directory. Coordinates are rectified-left-camera
+OpenCV axes in metres. `meta/info.json` is updated after feature publication.
+Provider `observation.raw_hand_*` features are preserved.
+
+Outputs are staged and published together with rollback on publication errors.
+Run a single writer per dataset. Existing outputs are recomputed; no reuse is
+performed by this entry. No KS3 upload or world-coordinate transform is included.
