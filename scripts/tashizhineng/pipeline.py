@@ -23,7 +23,7 @@ from humancoin_datasets.download_data.downloader import KS3Downloader, RECEIPT
 from humancoin_datasets.download_data.tashizhineng.inventory import SOURCE
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.tashizhineng.run import CHEST_VIDEOS, plan as upload_plan
+from humancoin_datasets.upload_data.tashizhineng.run import chest_video_keys, plan as upload_plan
 
 
 def batch_sources(args, client):
@@ -106,13 +106,15 @@ def process_sample(source, args, client, report):
 
     if "upload" not in record:
         KS3Downloader(raw.parent, args.ks3_tool, args.ks3_config, args.jobs).download(source)
-        if not (converted / "meta/info.json").is_file():
+        metadata = converted / "meta/info.json"
+        if not metadata.is_file():
             run_logged_command([args.python, str(REPO / "third_party/Multi-Frequency-LeRobot/format_convert/"
                                  "tashizhineng/convert_tashizhineng.py"), "--source", str(raw),
                                 "--output-dir", str(converted), "--ffmpeg", args.ffmpeg,
                                 "--translation-unit", args.translation_unit], report / f"{name}_convert.log", cwd=REPO)
+        left_camera, _ = chest_video_keys(json.loads(metadata.read_text(encoding="utf-8")))
         run_logged_command([args.python, str(REPO / "third_party/argus/review/base/run.py"),
-                            "--data", str(converted / f"videos/chunk-000/{CHEST_VIDEOS[0]}/episode_000000.mp4"),
+                            "--data", str(converted / f"videos/chunk-000/{left_camera}/episode_000000.mp4"),
                             "--output", str(converted / "annotation/episode_000000_structured.json"),
                             "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", "0"],
                            report / f"{name}_annotate.log", cwd=REPO)

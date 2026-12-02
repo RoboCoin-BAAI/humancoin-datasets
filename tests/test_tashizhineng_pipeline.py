@@ -23,7 +23,7 @@ class TashizhinengPipelineTest(unittest.TestCase):
         self.report = root / "report" / batch
         self.source = pipeline.SOURCE + name + "/"
         self.destination = "ks3://test-bucket/publish/"
-        self.target = self.destination + "l1_kitchen_pour_task_1920x1536_30fps_2views/" + name + "/"
+        self.target = self.destination + "l1_kitchen_pour_task_1920x1536_30fps_6views/" + name + "/"
         batch_csv = root / "batch.csv"
         with batch_csv.open("w", encoding="utf-8", newline="") as stream:
             csv.writer(stream).writerows([("目标路径",), (self.source,)])
@@ -41,12 +41,15 @@ class TashizhinengPipelineTest(unittest.TestCase):
         if log.name.endswith("_convert.log"):
             metadata = self.converted / "meta/info.json"
             metadata.parent.mkdir(parents=True)
-            features = {key: {"dtype": "video", "shape": [1536, 1920, 3], "fps": 30.0}
-                        for key in pipeline.CHEST_VIDEOS}
+            cameras = ("observation.images.left_chest_video_rectified",
+                       "observation.images.right_chest_video_rectified",
+                       "observation.images.left_wrist_camera_ldl_video", "observation.images.left_wrist_camera_ldr_video",
+                       "observation.images.right_wrist_camera_rdl_video", "observation.images.right_wrist_camera_rdr_video")
+            features = {key: {"dtype": "video", "shape": [1536, 1920, 3], "fps": 30.0} for key in cameras}
             metadata.write_text(json.dumps({"features": features}))
         elif log.name.endswith("_annotate.log"):
             video = command[command.index("--data") + 1]
-            self.assertIn("/observation.images.chest_left_rectified/", video)
+            self.assertIn("/observation.images.left_chest_video_rectified/", video)
             annotation = self.converted / "annotation/episode_000000_structured.json"
             annotation.parent.mkdir()
             annotation.write_text(json.dumps({"scene_classification": {"area": "kitchen"},

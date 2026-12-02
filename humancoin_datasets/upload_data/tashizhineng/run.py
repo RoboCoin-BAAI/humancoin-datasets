@@ -13,12 +13,23 @@ from humancoin_datasets.upload_data.readme_upload.check_load import validate_dat
 
 
 CHEST_VIDEOS = (
-    "observation.images.chest_left_rectified",
-    "observation.images.chest_right_rectified",
+    "observation.images.left_chest_video_rectified",
+    "observation.images.right_chest_video_rectified",
 )
 
 
+def chest_video_keys(info):
+    features = info.get("features") if isinstance(info, dict) else None
+    if isinstance(features, dict) and all(
+        isinstance(features.get(key), dict) and features[key].get("dtype") == "video"
+        for key in CHEST_VIDEOS
+    ):
+        return CHEST_VIDEOS
+    raise ValueError("Expected converted chest videos in dataset metadata")
+
+
 def publication_group(sample, info, area, common_task_name):
+    left_camera, _ = chest_video_keys(info)
     annotation = sample / "annotation" / "episode_000000_structured.json"
     if annotation.parent.is_symlink() or annotation.is_symlink():
         raise ValueError(f"Annotation must not be a symlink: {annotation}")
@@ -34,7 +45,7 @@ def publication_group(sample, info, area, common_task_name):
             raise ValueError(f"{sample.name}: provide a lowercase snake_case label in the annotation or {flag}")
 
     features = info["features"]
-    camera = features[CHEST_VIDEOS[0]]
+    camera = features[left_camera]
     shape = camera.get("shape")
     fps = camera.get("fps", info.get("fps"))
     if (not isinstance(shape, list) or len(shape) != 3
@@ -64,12 +75,6 @@ def plan(batch, destination, area=None, common_task_name=None):
         if sample.is_symlink() or metadata.parent.is_symlink() or metadata.is_symlink():
             raise ValueError(f"Dataset and metadata must not be symlinks: {sample}")
         info = json.loads(metadata.read_text(encoding="utf-8"))
-        features = info.get("features") if isinstance(info, dict) else None
-        if not isinstance(features, dict) or any(
-            not isinstance(features.get(key), dict) or features[key].get("dtype") != "video"
-            for key in CHEST_VIDEOS
-        ):
-            raise ValueError(f"Expected converted chest videos in {metadata}")
         repo_id = repo_id_for(sample, "HumanCOIN", f"HumanCOIN/{sample.name}")
         group = publication_group(sample, info, area, common_task_name)
         items.append((sample, prefix(f"{destination}{group}/{sample.name}"), info, repo_id))
