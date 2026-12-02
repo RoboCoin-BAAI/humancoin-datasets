@@ -62,3 +62,26 @@ python -m humancoin_datasets.upload_data.tashizhineng.run \
 将 `TASHIZHINENG_KS3_DESTINATION` 设为它石的 `ks3://桶名/发布前缀/`。发布分组使用标注里的 `scene_classification.area` 和 `common_task_name`，标注缺失时用 `--area` 和 `--common-task-name` 提供。分辨率和帧率来自左目视频特征，视角数统计彩色视频。
 
 `--dry-run` 在本地检查转换元数据并打印目标目录。正式上传时去掉 `--dry-run`，可用 `--ks3-tool` 和 `--ks3-config` 指定本机的 KS3 客户端及配置。入口会先做 HumanCOIN 读回，再上传并逐个核对对象大小。
+
+## 批次流水线
+
+设置 `TASHIZHINENG_KS3_DESTINATION` 为实际发布前缀，并在配置好 Qwen 凭据的终端中任选一条运行。
+
+```bash
+python scripts/tashizhineng/pipeline.py --batch-id 1 --keep-local
+python scripts/tashizhineng/pipeline.py --batch-id 1 --delete-local
+```
+
+流水线从它石的 `batch_csv/batch_0000001.csv` 读取原始路径，也接受 `--batch-csv /path/to/batch_0000001.csv`。每条样例依次下载、转换、用胸部左目标注、读回并分组上传。阶段日志、上传回执和汇总写到 `~/data/tashizhineng_pipeline/`。同一批次重跑时复用转换和已经验证的上传结果。
+
+`--delete-local` 在样例上传和 `final_batch_csv` 均核验通过后删除对应的本地原始数据和转换产物。`--keep-local` 是默认行为。可加 `--dry-run` 只读取批次 CSV 和查看计划，使用本地 CSV 时整个预演在本地完成。正式标注沿用 Argus 的 `--cap 0`，即不设费用上限。
+
+### 后台运行批次范围
+
+```bash
+bash scripts/tashizhineng/run_background.sh \
+  --start-batch 6 --end-batch 200 \
+  --workers 4 --jobs 16 --delete-local
+```
+
+批次按顺序运行，包含首尾。`--workers` 控制同批次并发样例数，`--jobs` 控制每条样例的 KS3 下载并发数。后台脚本打印 PID 和 `~/logs/tashizhineng/` 下的日志路径。Python 优先使用 `TASHIZHINENG_PYTHON` 指定的解释器，其次使用当前激活的虚拟环境、`/opt/ego/bin/python` 或 `python3`。可用 `--dry-run` 预览整个批次范围。
