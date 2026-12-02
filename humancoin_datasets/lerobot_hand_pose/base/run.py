@@ -1,6 +1,7 @@
 """Resident calibrated hand inference followed by wrist-depth anchoring."""
 import argparse
 import json
+import os
 import shutil
 from pathlib import Path
 import sys
@@ -25,6 +26,13 @@ def main(argv=None):
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--keep-raw', action='store_true', help='Retain raw model predictions for debugging')
     args = parser.parse_args(argv)
+    ffmpeg = shutil.which(args.ffmpeg)
+    if ffmpeg is None:
+        parser.error(f'FFmpeg executable not found: {args.ffmpeg}')
+    args.ffmpeg = str(Path(ffmpeg).resolve())
+    os.environ['PATH'] = str(Path(args.ffmpeg).parent) + os.pathsep + os.environ.get('PATH', '')
+    if shutil.which('ffprobe') is None:
+        parser.error('ffprobe not found alongside ffmpeg or on PATH')
     if args.window_batch_size < 1:
         parser.error('window-batch-size must be positive')
     sessions = discover(args.source)
