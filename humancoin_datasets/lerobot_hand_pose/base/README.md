@@ -25,8 +25,9 @@ rescale the hand or alter joint articulation. Current gates require depth
 wrist depth disagreement <= 0.25 m. Absent hands or rejected anchors produce
 null coordinates. These are heuristic gates, not a verified accuracy guarantee.
 
-Raw `prediction.npz` and model metadata are retained in
-`hand/chunk-XXX/episode_XXXXXX/`. Corrected points are published as
+Raw predictions and model metadata are temporary by default. Add `--keep-raw`
+to retain them in `hand/chunk-XXX/episode_XXXXXX/` for debugging.
+Corrected points are published as
 `observation.hand_left_points.parquet` and `observation.hand_right_points.parquet`
 under the episode's data directory. Coordinates are rectified-left-camera
 OpenCV axes in metres. `meta/info.json` is updated after feature publication.

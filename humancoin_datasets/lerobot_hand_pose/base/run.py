@@ -1,6 +1,7 @@
 """Resident calibrated hand inference followed by wrist-depth anchoring."""
 import argparse
 import json
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -22,6 +23,7 @@ def main(argv=None):
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--keep-raw', action='store_true', help='Retain raw model predictions for debugging')
     args = parser.parse_args(argv)
     if args.window_batch_size < 1:
         parser.error('window-batch-size must be positive')
@@ -74,6 +76,10 @@ def main(argv=None):
                     valid = export_hand_points(raw / 'prediction.npz', episode, k,
                                                camera=inputs['timestamps'].stem, destination=target,
                                                ffmpeg=args.ffmpeg)
+                    for side in ('left', 'right'):
+                        table = pq.read_table(target / f'observation.hand_{side}_points.parquet')
+                        if table.num_rows != count or len(table.column_names) != 65:
+                            raise ValueError('Corrected hand point shape or frame count mismatch')
                     info = json.loads((session / 'meta/info.json').read_text())
                     from .fusion import COLUMNS
                     for side in ('left', 'right'):
@@ -90,6 +96,9 @@ def main(argv=None):
                         intrinsics=k, depth_metadata=str(depth), valid_hand_frames=valid,
                         method='wrist_depth_translation', invalid_policy='null',
                         depth_range_m=[0.15, 2], max_wrist_depth_difference_m=0.25))
+                    if not args.keep_raw:
+                        # Raw inference is temporary; publish only corrected features and info.
+                        shutil.rmtree(raw)
                     publish_files(stage, session, staging_base=stage.parent)
                 print(json.dumps(dict(session=str(session), episode=str(episode), status='done', valid_hand_frames=valid)), flush=True)
             except Exception as error:
