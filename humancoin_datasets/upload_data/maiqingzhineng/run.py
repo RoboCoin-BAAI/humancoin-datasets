@@ -1,8 +1,9 @@
-"""Upload processed Maiqingzhineng clips into a flat batch directory.
+"""Upload processed Maiqingzhineng clips grouped by area and common task.
 
 ``--batch-dir`` may be one clip directory, or a batch whose children are
 ``{session}_{clip}`` directories. Each clip is published at
-``{destination}/batch_0000001/{session}_{clip}/``.
+``{destination}/l1_{area}_{task}_{width}x{height}_{fps}fps/{session}/{clip}/``.
+The ``fps`` in that directory is the top-level integer in ``meta/info.json``.
 """
 
 import argparse
@@ -19,7 +20,6 @@ from humancoin_datasets.annotation_tasks import sync_task
 
 
 LABEL = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
-BATCH_DIR = re.compile(r"batch_[0-9]{7}\Z")
 CAMERA = "observation.images.head_left_rectified"
 UPLOAD_EXCLUDE = ("annotation/argus", "calibrations/source_geometry.json")
 
@@ -93,12 +93,12 @@ def datasets(batch):
     return found
 
 
-def batch_label(dataset, batch):
-    """``batch_0000001`` from the batch directory or the clip's parent."""
-    for candidate in (batch, dataset.parent, dataset.parent.parent):
-        if BATCH_DIR.fullmatch(candidate.name):
-            return candidate.name
-    raise ValueError(f"Dataset is not inside a batch_0000001 directory: {dataset}")
+def published_fps(info):
+    """Top-level dataset fps, with the fractional part removed."""
+    fps = info.get("fps")
+    if type(fps) not in (int, float) or not math.isfinite(fps) or fps < 1:
+        raise ValueError(f"Invalid top-level fps: {fps}")
+    return int(fps)
 
 
 def plan(batch, destination):
@@ -119,14 +119,15 @@ def plan(batch, destination):
         info = json.loads((dataset / "meta/info.json").read_text(encoding="utf-8"))
         camera = info["features"][CAMERA]
         shape = camera.get("shape", [])
-        fps = camera.get("fps", info.get("fps"))
+        camera_fps = camera.get("fps", info.get("fps"))
         if (camera.get("dtype") != "video" or len(shape) != 3
                 or any(type(value) is not int or value <= 0 for value in shape[:2])
-                or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
+                or type(camera_fps) not in (int, float) or not math.isfinite(camera_fps) or camera_fps <= 0):
             raise ValueError(f"Invalid left video specification: {dataset}")
-        folder = session + "_" + clip
-        items.append(dict(local=str(dataset), destination=destination + batch_label(dataset, batch)
-                          + "/" + folder + "/", info=info))
+        height, width = shape[:2]
+        group = f"l1_{area}_{task}_{width}x{height}_{published_fps(info)}fps"
+        items.append(dict(local=str(dataset), destination=destination + group + "/"
+                          + session + "/" + clip + "/", info=info))
     return items
 
 
