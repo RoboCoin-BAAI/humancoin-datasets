@@ -27,7 +27,7 @@ MASTER_SCHEMA = pa.schema([
     ("index", pa.int64()),
     ("task_index", pa.int64()),
 ])
-IMAGE_DIMENSIONS = ["height", "width", "channel"]
+IMAGE_DIMENSIONS = ["height", "width", "channels"]
 POSE_DIMENSIONS = ["x", "y", "z", "qx", "qy", "qz", "qw"]
 HAND_POINTS = ["base", "palm"] + [
     f"{finger}{joint}"
@@ -42,7 +42,10 @@ INFO_FIELDS = (
     "video_files_size_in_mb", "splits", "data_path", "index_path", "video_path",
 )
 INDEX_INFO_FIELDS = ("timestamp", "frame_index", "episode_index", "index", "task_index")
-VIDEO_INFO_FIELDS = ("video.fps", "video.codec", "video.pix_fmt", "video.is_depth_map", "has_audio")
+VIDEO_INFO_FIELDS = (
+    "video.fps", "video.codec", "video.pix_fmt", "video.width", "video.height",
+    "video.channels", "video.is_depth_map", "has_audio",
+)
 logger = logging.getLogger(__name__)
 
 
@@ -263,6 +266,7 @@ def verify_video(path, size, fps, count, ffprobe="ffprobe"):
     finally:
         reader.release()
     return {"video.fps": fps, "video.codec": probe["codec_name"], "video.pix_fmt": probe["pix_fmt"],
+            "video.width": probe["width"], "video.height": probe["height"], "video.channels": 3,
             "video.is_depth_map": False, "has_audio": any(s["codec_type"] == "audio" for s in streams)}
 
 
@@ -305,6 +309,7 @@ def write_calibration(source, stage, output, calibration, params, size, fps, cou
         "baseline_source_units": params["baseline_source_units"],
         "common_valid_pixel_fraction": params["common_valid_pixel_fraction"],
         "timestamp_provenance": "source shared frame timestamps; independent camera clocks not present",
+        "rectified_camera_model": "pinhole",
         "source_camera_to_feature": CHEST,
     })
     logger.info("Calibration manifest: metric baseline=%.8f m (%s)", baseline_m, unit_status)
@@ -359,6 +364,7 @@ def convert(source, output, translation_unit, ffmpeg="ffmpeg", ffprobe="ffprobe"
                 columns[names[0]] = values
             if key != "timestamp_unix_ns":
                 spec["coordinate_frame"] = "supplier convention; unverified"
+                spec["fps"] = float(fps)
             features[key] = spec
             write_checked_table(data / f"{key}.parquet", pa.table(columns))
 
