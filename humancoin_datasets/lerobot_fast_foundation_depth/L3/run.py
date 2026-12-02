@@ -33,7 +33,7 @@ def main(argv=None):
     p.add_argument("--cpu-threads", type=int, default=2, help="CPU and decode threads per GPU worker")
     p.add_argument("--depth-format", choices=("files", "hevc12"), default="hevc12")
     p.add_argument("--ffmpeg", default="ffmpeg")
-    p.add_argument("--hevc12-preset", default="slow")
+    p.add_argument("--hevc12-preset", default="medium")
     p.add_argument("--encode-threads", type=int, default=2)
     p.add_argument("--save-vis", action=argparse.BooleanOptionalAction, default=False,
                    help="Enable preview video explicitly (default: disabled); overrides YAML")
