@@ -1,6 +1,7 @@
 """Keep the original model/numerics; overlap CPU decode and output with CUDA."""
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import shutil
 import time
@@ -38,13 +39,13 @@ class DepthEngine:
             path = Path(override or paths[key]).expanduser()
             paths[key] = str(path.resolve() if override or path.is_absolute() else (config_path.parent / path).resolve())
         settings.setdefault("parameters", {}).update(start=options["start"], num_frames=options["num_frames"], overwrite=True)
-        for key in ("save_vis", "preview_every_n_frames", "valid_iters"):
+        for key in ("save_vis", "preview_every_n_frames", "valid_iters", "scale"):
             if options.get(key) is not None:
                 settings["parameters"][key] = options[key]
         self.config = config_from_yaml(settings, manifest=Path(), output_dir=Path())
         c = self.config
-        if c.scale != .5 or c.valid_iters < 1:
-            raise ValueError("High-throughput mode requires scale=0.5 and valid_iters >= 1")
+        if not math.isfinite(c.scale) or not 0 < c.scale <= 1 or c.valid_iters < 1:
+            raise ValueError("Require finite scale in (0, 1] and valid_iters >= 1")
         video_mode = options.get("depth_format") == "hevc12"
         if video_mode and not 0 < c.max_depth_m <= 4.095:
             raise ValueError("HEVC12 millimeter depth requires max_depth_m <= 4.095")
@@ -184,7 +185,7 @@ class DepthEngine:
                 if depth_video[0] is None:
                     depth_video[0] = HEVC12Writer(work / "depth_hevc12.mp4", size=(depth.shape[1], depth.shape[0]),
                         fps=state["fps"], max_depth_m=c.max_depth_m, ffmpeg=self.options.get("ffmpeg", "ffmpeg"),
-                        preset=self.options.get("hevc12_preset", "slow"), threads=self.options.get("encode_threads", 4))
+                        preset=self.options.get("hevc12_preset", "medium"), threads=self.options.get("encode_threads", 4))
                 depth_video[0].write(depth)
             if not video_mode and c.save_npy:
                 np.save(depth_path_for_frame(work, index), depth)
@@ -243,7 +244,7 @@ class DepthEngine:
             elapsed_s=elapsed, fps=len(processed) / elapsed, timings=stats, synchronization_checked=False,
             timestamp_lookup="source_timestamps.parquet row indexed by original frame number")
         report["depth_storage"] = (dict(file="depth_hevc12.mp4", mask_file="valid_mask_ffv1.mkv", container="mp4", crf=0,
-            preset=self.options.get("hevc12_preset", "slow"), codec="hevc", pixel_format="gray12le",
+            preset=self.options.get("hevc12_preset", "medium"), codec="hevc", pixel_format="gray12le",
             lossless=False, requires_valid_mask=True, unit="millimeter", invalid_value=0, max_depth_m=c.max_depth_m,
             width=depth_video[0].size[0], height=depth_video[0].size[1], frames=depth_video[0].count,
             fps=state["fps"], video_index_to_source_index=f"source_index = video_index + {state['start']}")

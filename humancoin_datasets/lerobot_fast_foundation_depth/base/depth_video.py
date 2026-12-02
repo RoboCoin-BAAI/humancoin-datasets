@@ -32,7 +32,7 @@ def _forget_process(process):
 
 
 class HEVC12Writer:
-    def __init__(self, path, *, size, fps, max_depth_m=4., ffmpeg="ffmpeg", preset="slow", threads=2, lossless=False):
+    def __init__(self, path, *, size, fps, max_depth_m=4., ffmpeg="ffmpeg", preset="medium", threads=2, lossless=False):
         from humancoin_datasets.archive_depth_cache.compute import build_hevc12_command
 
         if not 0 < max_depth_m <= 4.095:

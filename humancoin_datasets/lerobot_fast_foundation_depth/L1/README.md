@@ -90,7 +90,7 @@ PNG 为 uint16 毫米深度，0 无效；开启 `save_npy` 后另存米制 float
 
 ## Compressed HEVC12 MP4 (default)
 
-L1/L3 throughput defaults to `--depth-format hevc12 --hevc12-preset slow`.
+L1/L3 throughput defaults to `--depth-format hevc12 --hevc12-preset medium`.
 Encoding matches archive_depth_cache: CRF 0, slow, lossless=false, gray12le,
 plus a lossless FFV1 validity mask. Valid depth values can have coding error.
 Maximum depth is 4.095 meters; default is 4.0 meters. No new PNG/NPY files are written.

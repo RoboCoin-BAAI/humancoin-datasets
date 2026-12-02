@@ -1,12 +1,19 @@
 """Persistent per-GPU workers with dynamically claimed episode tasks."""
 from contextlib import redirect_stdout, redirect_stderr
 import json
+import hashlib
 import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
 import time
 import traceback
+
+
+def external_log(session, filename):
+    session = Path(session).resolve()
+    identity = hashlib.sha256(str(session).encode()).hexdigest()[:16]
+    return Path.home() / 'logs' / 'humancoin_depth' / identity / filename
 
 
 def gpu_worker(device, tasks, results, options, engine_factory=None):
@@ -33,7 +40,7 @@ def gpu_worker(device, tasks, results, options, engine_factory=None):
         try:
             offset = options.get("right_frame_offset", 0)
             suffix = f"_right_offset_{'m' if offset < 0 else 'p'}{abs(offset)}" if offset else ""
-            log = Path(task["session"]) / "annotation" / f"depth_{Path(task['episode']).parent.name}_{Path(task['episode']).name}{suffix}.log"
+            log = external_log(task['session'], f"depth_{Path(task['episode']).parent.name}_{Path(task['episode']).name}{suffix}.log")
             log.parent.mkdir(parents=True, exist_ok=True)
             with log.open("w", encoding="utf-8") as f, redirect_stdout(f), redirect_stderr(f):
                 try:
