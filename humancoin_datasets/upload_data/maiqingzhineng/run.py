@@ -2,9 +2,10 @@
 
 ``--batch-dir`` may be one clip directory, or a batch whose children are
 ``{session}_{clip}`` directories. Each clip is published at
-``{destination}/l1_{area}_{task}_{width}x{height}_{fps}fps/{session}_{clip}/``.
-The ``fps`` in that directory is the top-level integer in ``meta/info.json``.
-The clip directory is one flat folder, not ``{session}/{clip}``.
+``{destination}/l1_{area}_{common_task_name}_{width}x{height}_{fps}fps_{views}views/l1_{area}_{task_name}_{session}_{clip}/``.
+Resolution, ``fps`` and the left-video check come from
+``observation.images.head_left_rectified``. ``views`` counts video features in
+``meta/info.json``. The clip directory is one flat folder, not ``{session}/{clip}``.
 """
 
 import argparse
@@ -94,14 +95,6 @@ def datasets(batch):
     return found
 
 
-def published_fps(info):
-    """Top-level dataset fps, with the fractional part removed."""
-    fps = info.get("fps")
-    if type(fps) not in (int, float) or not math.isfinite(fps) or fps < 1:
-        raise ValueError(f"Invalid top-level fps: {fps}")
-    return int(fps)
-
-
 def plan(batch, destination):
     batch = Path(batch).expanduser().resolve()
     destination = prefix(destination)
@@ -126,9 +119,19 @@ def plan(batch, destination):
                 or type(camera_fps) not in (int, float) or not math.isfinite(camera_fps) or camera_fps <= 0):
             raise ValueError(f"Invalid left video specification: {dataset}")
         height, width = shape[:2]
-        group = f"l1_{area}_{task}_{width}x{height}_{published_fps(info)}fps"
+        views = sum(feature.get("dtype") == "video" for feature in info["features"].values())
+        name = labels.get("task_name")
+        if name is None:
+            name = "other_task"
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Invalid task_name in {annotation}")
+        name = re.sub(r"[\s-]+", "_", name.strip().lower())
+        if not LABEL.fullmatch(name):
+            raise ValueError(f"Unsafe task_name for directory in {annotation}")
+        group = f"l1_{area}_{task}_{width}x{height}_{camera_fps:g}fps_{views}views"
+        instance = f"l1_{area}_{name}_{session}_{clip}"
         items.append(dict(local=str(dataset), destination=destination + group + "/"
-                          + session + "_" + clip + "/", info=info))
+                          + instance + "/", info=info))
     return items
 
 
