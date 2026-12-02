@@ -1,6 +1,7 @@
 """Keep the original model/numerics; overlap CPU decode and output with CUDA."""
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import shutil
 import time
@@ -38,13 +39,13 @@ class DepthEngine:
             path = Path(override or paths[key]).expanduser()
             paths[key] = str(path.resolve() if override or path.is_absolute() else (config_path.parent / path).resolve())
         settings.setdefault("parameters", {}).update(start=options["start"], num_frames=options["num_frames"], overwrite=True)
-        for key in ("save_vis", "preview_every_n_frames", "valid_iters"):
+        for key in ("save_vis", "preview_every_n_frames", "valid_iters", "scale"):
             if options.get(key) is not None:
                 settings["parameters"][key] = options[key]
         self.config = config_from_yaml(settings, manifest=Path(), output_dir=Path())
         c = self.config
-        if c.scale != .5 or c.valid_iters < 1:
-            raise ValueError("High-throughput mode requires scale=0.5 and valid_iters >= 1")
+        if not math.isfinite(c.scale) or not 0 < c.scale <= 1 or c.valid_iters < 1:
+            raise ValueError("Require finite scale in (0, 1] and valid_iters >= 1")
         video_mode = options.get("depth_format") == "hevc12"
         if video_mode and not 0 < c.max_depth_m <= 4.095:
             raise ValueError("HEVC12 millimeter depth requires max_depth_m <= 4.095")
