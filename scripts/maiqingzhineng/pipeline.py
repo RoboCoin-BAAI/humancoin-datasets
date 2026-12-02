@@ -6,9 +6,9 @@ for one clip:
 
 download, convert, load, quality, annotate, upload.
 
-``quality`` is recorded as not configured. Upload groups the clip by the
-annotated area and common task, then removes that clip's local data only after
-its upload has been size-checked.
+``quality`` is recorded as not configured. Upload stores the clip flat at
+``batch_0000001/{session}_{clip}/``, then removes that clip's local data only
+after its upload has been size-checked.
 """
 
 import argparse

@@ -1,8 +1,8 @@
-"""Upload processed Maiqingzhineng clips grouped by area and common_task_name.
+"""Upload processed Maiqingzhineng clips into a flat batch directory.
 
 ``--batch-dir`` may be one clip directory, or a batch whose children are
 ``{session}_{clip}`` directories. Each clip is published at
-``{destination}/l1_{area}_{task}_{width}x{height}_{fps}fps/{session}/{clip}/``.
+``{destination}/batch_0000001/{session}_{clip}/``.
 """
 
 import argparse
@@ -19,6 +19,7 @@ from humancoin_datasets.annotation_tasks import sync_task
 
 
 LABEL = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
+BATCH_DIR = re.compile(r"batch_[0-9]{7}\Z")
 CAMERA = "observation.images.head_left_rectified"
 UPLOAD_EXCLUDE = ("annotation/argus", "calibrations/source_geometry.json")
 
@@ -92,6 +93,14 @@ def datasets(batch):
     return found
 
 
+def batch_label(dataset, batch):
+    """``batch_0000001`` from the batch directory or the clip's parent."""
+    for candidate in (batch, dataset.parent, dataset.parent.parent):
+        if BATCH_DIR.fullmatch(candidate.name):
+            return candidate.name
+    raise ValueError(f"Dataset is not inside a batch_0000001 directory: {dataset}")
+
+
 def plan(batch, destination):
     batch = Path(batch).expanduser().resolve()
     destination = prefix(destination)
@@ -115,10 +124,9 @@ def plan(batch, destination):
                 or any(type(value) is not int or value <= 0 for value in shape[:2])
                 or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
             raise ValueError(f"Invalid left video specification: {dataset}")
-        height, width = shape[:2]
-        group = f"l1_{area}_{task}_{width}x{height}_{fps:g}fps"
-        items.append(dict(local=str(dataset), destination=destination + group + "/"
-                          + session + "/" + clip + "/", info=info))
+        folder = session + "_" + clip
+        items.append(dict(local=str(dataset), destination=destination + batch_label(dataset, batch)
+                          + "/" + folder + "/", info=info))
     return items
 
 

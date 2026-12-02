@@ -20,7 +20,9 @@
 
 # 单批流水线：一条 clip 走完下载、转化、加载检查、标注、上传后再处理下一条
 /opt/ego/bin/python scripts/maiqingzhineng/pipeline.py \
-  --batch-id 1 --delete-local
+  --batch-id 1 --delete-local \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --sample-fps 0.5
 
 # 后台按批运行
 bash scripts/maiqingzhineng/run_background.sh \
