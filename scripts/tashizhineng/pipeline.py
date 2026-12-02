@@ -25,6 +25,8 @@ from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.tashizhineng.run import chest_video_keys, plan as upload_plan
 
+DESTINATION = "ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/tashizhineng/tashizhineng_humancoin/"
+
 
 def batch_sources(args, client):
     if args.batch_csv:
@@ -178,8 +180,8 @@ def main(argv=None):
     parser.add_argument("--end-batch", type=int, help="Last batch in an inclusive range")
     parser.add_argument("--batch-csv", type=Path, help="Use a local CSV instead of downloading the batch CSV")
     parser.add_argument("--source", default=SOURCE)
-    parser.add_argument("--destination", default=os.environ.get("TASHIZHINENG_KS3_DESTINATION"),
-                        help="Required KS3 publish root, or set TASHIZHINENG_KS3_DESTINATION")
+    parser.add_argument("--destination", default=os.environ.get("TASHIZHINENG_KS3_DESTINATION") or DESTINATION,
+                        help="KS3 publish root; defaults to the tashizhineng_humancoin prefix")
     parser.add_argument("--raw-root", type=Path, default=Path.home() / "data/tashizhineng")
     parser.add_argument("--output-root", type=Path, default=Path.home() / "data/tashizhineng_humancoin")
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data/tashizhineng_pipeline")
