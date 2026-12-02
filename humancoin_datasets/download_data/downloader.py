@@ -60,13 +60,8 @@ class KS3Downloader:
         self.jobs = jobs
         self.output_root.mkdir(parents=True, exist_ok=True)
 
-    def download(self, source: str, name: str | None = None) -> DownloadResult:
-        source, default_name = session_source(source)
-        if name is None:
-            name = default_name
-        elif (name != Path(name).name or name in {".", "..", ".downloads", ".locks"}
-              or "/" in name or "\\" in name or "\x00" in name):
-            raise DownloadError("Local directory name must be one path component")
+    def download(self, source: str) -> DownloadResult:
+        source, name = session_source(source)
         locks = self.output_root / ".locks"
         locks.mkdir(exist_ok=True)
         # Prevent overlapping direct/DB workers from publishing the same folder.

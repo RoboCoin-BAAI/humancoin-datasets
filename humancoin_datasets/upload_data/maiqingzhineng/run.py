@@ -20,6 +20,7 @@ from humancoin_datasets.annotation_tasks import sync_task
 
 LABEL = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
 CAMERA = "observation.images.head_left_rectified"
+UPLOAD_EXCLUDE = ("annotation/argus", "calibrations/source_geometry.json")
 
 
 def default_tool():
@@ -147,7 +148,7 @@ def main(argv=None):
             item["info"] = json.loads((local / "meta/info.json").read_text(encoding="utf-8"))
             validate_dataset_load(local, "HumanCOIN/" + local.name, item["info"])
             result.update(client.upload_directory(local, item["destination"], recursive_copy=True,
-                                                  exclude=("annotation/argus",)))
+                                                  exclude=UPLOAD_EXCLUDE))
             result["status"] = "done"
         except Exception as error:
             failed += 1

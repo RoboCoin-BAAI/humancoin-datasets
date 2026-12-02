@@ -1,0 +1,27 @@
+# 生成清单。每一行是一个 stereo_1920x1200-*，输出目录必须是空的
+/opt/ego/bin/python -m humancoin_datasets.download_data.maiqingzhineng.inventory \
+  --output-dir "$HOME/data/maiqingzhineng/batches"
+
+# 将整理好的 csv 上传回 KS3，会自动创建 batch_csv
+/opt/ego/bin/python -m humancoin_datasets.upload_data.base.upload_batches \
+  --csv-dir "$HOME/data/maiqingzhineng/batches" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/
+
+# 按 batch 下载。每个 stereo_1920x1200-* 同时带上配对的 stereo_3840x1200-*.mp4
+/opt/ego/bin/python -m humancoin_datasets.download_data.maiqingzhineng.download \
+  --source ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/ \
+  --batch-id 1 \
+  --output-dir "$HOME/data/maiqingzhineng"
+
+# 转化。输出目录使用同样的 {session}_{clip} 文件夹名
+/opt/ego/bin/python third_party/Multi-Frequency-LeRobot/format_convert/maiqingzhineng/convert_maiqingzhineng.py \
+  --source "$HOME/data/maiqingzhineng/batch_0000001" \
+  --output-dir "$HOME/data/maiqingzhineng_humancoin/batch_0000001"
+
+# 单批流水线：一条 clip 走完下载、转化、加载检查、标注、上传后再处理下一条
+/opt/ego/bin/python scripts/maiqingzhineng/pipeline.py \
+  --batch-id 1 --delete-local
+
+# 后台按批运行
+bash scripts/maiqingzhineng/run_background.sh \
+  --start-batch 2 --end-batch 200 --workers 4 --jobs 16 --delete-local

@@ -9,17 +9,8 @@ import sys
 from urllib.parse import urlsplit
 
 
-def final_directory_name(source: str) -> str:
-    """Local folder used when each CSV row ends in a unique directory name."""
-    return urlsplit(source).path.strip("/").split("/")[-1]
-
-
-def read_batch(batch_csv: Path, directory_name=final_directory_name) -> list[str]:
-    """Read and validate a single-column KS3 directory CSV.
-
-    ``directory_name`` maps a normalized URI to the local folder that will
-    receive it. Rows that produce the same folder are rejected.
-    """
+def read_batch(batch_csv: Path) -> list[str]:
+    """Read and validate a single-column KS3 directory CSV."""
     with batch_csv.open(encoding="utf-8-sig", newline="") as file:
         rows = list(csv.reader(file))
 
@@ -42,10 +33,7 @@ def read_batch(batch_csv: Path, directory_name=final_directory_name) -> list[str
                 or any(part in ("", ".", "..") for part in parts)):
             raise ValueError(f"Invalid KS3 path on CSV row {row_number}: {source}")
         source = source.rstrip("/") + "/"
-        name = directory_name(source)
-        if (not isinstance(name, str) or not name or name in {".", ".."}
-                or "/" in name or "\\" in name or "\x00" in name):
-            raise ValueError(f"CSV row {row_number} has no local directory name: {source}")
+        name = parts[-1]
         if name in destinations:
             raise ValueError(
                 f"Duplicate session directory on CSV row {row_number}: {name} "

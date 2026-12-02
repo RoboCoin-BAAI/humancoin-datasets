@@ -1,11 +1,15 @@
   # 生成清单。每一行是一个 stereo_1920x1200-*，输出目录必须是空的
   python -m humancoin_datasets.download_data.maiqingzhineng.inventory \
-  --output-dir "$HOME/data/maiqingzhineng/batches"
+  --output-dir "$HOME/data/maiqingzhineng/batches" \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
 
   # 将整理好的csv，上传回对应ks3的路径下，会自动创建ks3路径下batch_csv文件夹
   python -m humancoin_datasets.upload_data.base.upload_batches \
   --csv-dir "$HOME/data/maiqingzhineng/batches" \
-  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/ \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
 
   # 按batch下载。每个 stereo_1920x1200-* 同时带上配对的 stereo_3840x1200-*.mp4
   python -m humancoin_datasets.download_data.maiqingzhineng.download \
@@ -20,10 +24,12 @@
   --source "$HOME/data/maiqingzhineng/batch_0000001" \
   --output-dir "$HOME/data/maiqingzhineng_humancoin/batch_0000001"
 
-  # 单批流水线：下载、转化、加载检查、标注、上传
-  /opt/ego/bin/python scripts/maiqingzhineng/pipeline.py \
+  # 单批流水线：一条 clip 下载、转化、加载检查、标注、上传后再处理下一条
+  python scripts/maiqingzhineng/pipeline.py \
   --batch-id 1 --delete-local
 
-  # 后台按批并发
-  bash scripts/maiqingzhineng/run_background.sh \
-  --start-batch 2 --end-batch 200 --workers 4 --jobs 16 --delete-local
+  # 后台按批运行。run_background.sh 里写死了 /opt/ego/bin/python，这台机器用当前 ego 环境直接启动
+  mkdir -p "$HOME/logs/maiqingzhineng"
+  nohup python -u scripts/maiqingzhineng/run_batches.py \
+  --start-batch 2 --end-batch 200 --workers 4 --jobs 16 --delete-local \
+  > "$HOME/logs/maiqingzhineng/pipeline.log" 2>&1 &

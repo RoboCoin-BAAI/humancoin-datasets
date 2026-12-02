@@ -5,7 +5,6 @@ from pathlib import Path
 import tempfile
 
 from humancoin_datasets.download_data.base.run import read_batch
-from humancoin_datasets.download_data.maiqingzhineng.inventory import local_directory_name
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
 
 
@@ -44,13 +43,13 @@ def main(argv=None):
         matches = [item for item in client.objects(uri) if item["uri"] == uri]
         if len(matches) != 1 or matches[0]["size"] != downloaded.stat().st_size:
             raise RuntimeError("Downloaded CSV size verification failed")
-        paths = read_batch(downloaded, local_directory_name)
+        paths = read_batch(downloaded)
         downloaded.replace(csv_directory / downloaded.name)
     failed = 0
     for index, source in enumerate(paths, 1):
         print(f"[{index}/{len(paths)}] {source}", flush=True)
         try:
-            result = downloader.download(source, name=local_directory_name(source))
+            result = downloader.download(source)
             print(f"{'Reused' if result.reused else 'Downloaded'} {result.path}", flush=True)
         except (OSError, RuntimeError) as error:
             failed += 1

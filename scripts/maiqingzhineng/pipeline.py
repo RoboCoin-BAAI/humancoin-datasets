@@ -28,12 +28,11 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from humancoin_datasets.download_data.base.batch import batch_name
-from humancoin_datasets.download_data.base.run import read_batch
-from humancoin_datasets.download_data.maiqingzhineng.download import download_clip
+from humancoin_datasets.download_data.maiqingzhineng.download import download_clip, read_clip_batch
 from humancoin_datasets.download_data.maiqingzhineng.inventory import (
     CLIP_NAME, SESSION_NAME, local_directory_name)
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.maiqingzhineng.run import plan as upload_plan
+from humancoin_datasets.upload_data.maiqingzhineng.run import UPLOAD_EXCLUDE, plan as upload_plan
 from humancoin_datasets.annotation_tasks import sync_task
 
 STAGES = ("download", "convert", "load", "quality", "annotate", "upload")
@@ -109,7 +108,8 @@ def run_logged_stage(stage, args, raw, converted, stream):
             return None
         print(f"{name}: convert", file=stream, flush=True)
         command([args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/maiqingzhineng/convert_maiqingzhineng.py",
-                 "--source", raw, "--output-dir", converted, "--ffprobe", args.ffprobe], stream)
+                 "--source", raw, "--output-dir", converted, "--ffprobe", args.ffprobe,
+                 "--ffmpeg", args.ffmpeg], stream)
         return None
     if stage == "load":
         print(f"{name}: load", file=stream, flush=True)
@@ -186,7 +186,7 @@ def process_clip(uri, args, client, report):
                 sync_task(converted)
                 destination = upload_plan(converted, args.destination)[0]["destination"]
                 record["stages"][stage]["result"] = client.upload_directory(
-                    converted, destination, recursive_copy=True, exclude=("annotation/argus",))
+                    converted, destination, recursive_copy=True, exclude=UPLOAD_EXCLUDE)
             else:
                 with log.open("a", encoding="utf-8") as stream:
                     run_logged_stage(stage, args, raw, converted, stream)
@@ -229,6 +229,7 @@ def main(argv=None):
     parser.add_argument("--ks3-config", type=Path, default=default_config())
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=64)
@@ -267,7 +268,7 @@ def main(argv=None):
             matches = [item for item in client.objects(uri) if item["uri"] == uri]
             if len(matches) != 1 or matches[0]["size"] != csv.stat().st_size:
                 raise ValueError("Batch CSV size verification failed")
-            paths = read_batch(csv, local_directory_name)
+            paths = read_clip_batch(csv)
             csv.replace(report / csv.name)
         results = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:

@@ -8,8 +8,7 @@ Canonical names follow dataset_field_naming_rules.md. The provider videos are
 already undistorted and stereo-rectified, so the copied views are published as
 ``observation.images.head_left_rectified`` and
 ``observation.images.head_right_rectified``. Fields that do not meet the
-naming contracts stay under ``observation.source.*`` and are described in
-``calibrations/source_geometry.json``. The 55-d provider MANO vector is not
+naming contracts stay under ``observation.source.*``. The 55-d provider MANO vector is not
 written as ``observation.hand_*_mano`` (that name is the 157-d layout).
 
 Example:
@@ -36,7 +35,6 @@ import pyarrow.parquet as pq
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 from format_convert.field_naming import (
-    CAMERA_OPTICAL_FRAME_CONVENTION,
     HAND_LANDMARK_NAMES,
     MOTION_FEATURES,
     image_feature,
@@ -304,6 +302,20 @@ def integer_fps(value):
     return int(fps)
 
 
+def publish_constant_rate(source, target, fps, ffmpeg):
+    """Copy one video and place frame N at N/fps seconds, without re-encoding."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [ffmpeg, "-nostdin", "-y", "-v", "error", "-i", str(source),
+         "-map", "0:v:0", "-c", "copy", "-an",
+         "-bsf:v", f"setts=ts=N/{int(fps)}/TB",
+         "-video_track_timescale", str(int(fps) * 1000),
+         str(target)],
+        capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"ffmpeg failed for {source}")
+
+
 def video_description(path, ffprobe):
     result = subprocess.run(
         [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_frames",
@@ -363,53 +375,6 @@ def structured_annotation(clip_dir, dataset, output, segments, timestamps):
             timeline="video from_timestamp plus the episode-local timestamp; source episodes are task segments"))
 
 
-def source_geometry(info, cameras, ee_duplicates):
-    provenance = info.get("conversion_provenance", {})
-    runtime = provenance.get("mano_runtime", {})
-    return dict(
-        provider="maiqingzhineng",
-        cameras=cameras,
-        optical_frame=CAMERA_OPTICAL_FRAME_CONVENTION,
-        coordinate_reference=info.get("coordinate_reference"),
-        slam_convention=provenance.get("slam_convention"),
-        camera_extrinsic_convention=info.get("camera_extrinsic_convention"),
-        extrinsic_formula=cameras.get("extrinsic_convention"),
-        unit_assumption=provenance.get("unit_assumption"),
-        head_pose=dict(
-            feature=MOTION_FEATURES["relative_head_pose"],
-            source_feature="obs_head_pose",
-            layout="x,y,z,qx,qy,qz,qw",
-            quaternion_order="xyzw",
-            frame="original left camera at frame 0 of this clip",
-            alignment="not aligned to a dataset-wide world frame"),
-        hand_points=dict(
-            features=[HAND_POINTS["left"], HAND_POINTS["right"]],
-            source_features=["left.obs_keypoints", "right.obs_keypoints"],
-            point_order=HAND_LANDMARK_NAMES,
-            point_order_basis="provider MANO joint_map order, equal to the canonical 21-landmark order",
-            joint_map=runtime.get("joint_map"),
-            frame="original left camera at frame 0 of this clip",
-            unit="meters",
-            wrist_translation_semantics=info.get("wrist_translation_semantics")),
-        wrist_pose=dict(
-            published=False,
-            reason="provider wrist pose, gripper pose and hawor state are not copied"),
-        end_effector_pose=dict(
-            omitted_because_identical_to_wrist=ee_duplicates,
-            source_features=["left.obs_ee_pose", "right.obs_ee_pose"]),
-        mano=dict(
-            published=False,
-            width=55,
-            reason="provider 55-d vector is not the 157-d MANO layout and is not copied"),
-        action=dict(
-            published=False,
-            reason="provider next-state vector is not copied"),
-        quality=dict(
-            published=False,
-            reason="provider quality, quality_source and presence are not copied"),
-        videos="provider undistorted stereo-rectified views copied without re-encoding")
-
-
 def require_provider_rectified(cameras):
     """Use rectified feature names only when the provider already delivered them."""
     provenance = str(cameras.get("intrinsics_provenance", "")).lower()
@@ -423,7 +388,7 @@ def require_provider_rectified(cameras):
             raise ValueError(f"{eye} camera still carries distortion parameters")
 
 
-def convert(clip, output, ffprobe="ffprobe"):
+def convert(clip, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
     clip, output = Path(clip).resolve(), Path(output).resolve()
     if clip == output or clip in output.parents or output in clip.parents:
         raise ValueError("Source and output directories must be disjoint")
@@ -436,7 +401,7 @@ def convert(clip, output, ffprobe="ffprobe"):
     cameras = json.loads((recording["dataset"] / "cameras.json").read_text(encoding="utf-8"))
     require_provider_rectified(cameras)
     count = recording["count"]
-    timestamps = recording["timestamps"]
+    timestamps = np.arange(count, dtype=np.float64) / info["fps"]
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix="." + output.name + "-", dir=output.parent))
     try:
@@ -448,7 +413,7 @@ def convert(clip, output, ffprobe="ffprobe"):
             target = stage / layout.DEFAULT_VIDEO_PATH.format(
                 episode_chunk=0, episode_index=0, video_key=key)
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(recording["videos"][eye], target)
+            publish_constant_rate(recording["videos"][eye], target, info["fps"], ffmpeg)
             probed[eye] = video_description(target, ffprobe)
             if probed[eye]["frames"] != count:
                 raise ValueError(f"{eye} video has {probed[eye]['frames']} frames, data has {count}")
@@ -533,8 +498,6 @@ def convert(clip, output, ffprobe="ffprobe"):
                 frame_count=count, codec=probed[eye]["codec"])
         write_json(stage / "calibrations/dataset_manifest.json", manifest)
         write_json(stage / "calibrations/cameras.json", cameras)
-        write_json(stage / "calibrations/source_geometry.json",
-                   source_geometry(info, cameras, ee_duplicates))
         stage.rename(output)
     except BaseException:
         shutil.rmtree(stage)
@@ -573,6 +536,7 @@ def main():
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--ffprobe", default="ffprobe")
+    parser.add_argument("--ffmpeg", default="ffmpeg")
     args = parser.parse_args()
     jobs = conversion_jobs(args.source.resolve())
     single = len(jobs) == 1 and jobs[0][1] is None
@@ -580,7 +544,7 @@ def main():
     for clip, relative in jobs:
         output = args.output_dir if relative is None else args.output_dir / relative
         try:
-            print(json.dumps(convert(clip, output, args.ffprobe), ensure_ascii=False), flush=True)
+            print(json.dumps(convert(clip, output, args.ffprobe, args.ffmpeg), ensure_ascii=False), flush=True)
         except Exception as error:
             failed += 1
             print(f"Failed {clip}: {error}", file=sys.stderr, flush=True)
