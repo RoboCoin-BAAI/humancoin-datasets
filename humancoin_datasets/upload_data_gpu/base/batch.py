@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -73,7 +74,10 @@ def main(argv=None):
     parser.add_argument('--ks3-tool', default='/opt/ks3/ks3util-2.18')
     parser.add_argument('--ks3-config', default='/opt/ks3/ks3util-config-team')
     parser.add_argument('--apply', action='store_true', help='Generate readme and upload; otherwise only run checks')
+    parser.add_argument('--delete-local', action='store_true', help='Delete verified datasets after publishing the batch CSV')
     args = parser.parse_args(argv)
+    if args.delete_local and not args.apply:
+        parser.error('--delete-local requires --apply')
     root = args.data_root.expanduser().resolve()
     rows = read_mapping(root / 'final_batch_csv' / (args.batch_id + '.csv'), args.source)
     client = KS3(args.ks3_tool, args.ks3_config)
@@ -114,7 +118,22 @@ def main(argv=None):
     if args.apply and published:
         publish(published, args.batch_id, args.source, root / 'publish_batch_csv', client,
                 csv_folder='publish_batch_csv')
-    return int(any(row['status'] == 'failed' for row in results))
+        if args.delete_local:
+            batch_dir = (root / args.batch_id).resolve()
+            for result in results:
+                if result['status'] != 'done':
+                    continue
+                path = Path(result['local_path'])
+                try:
+                    if path.is_symlink() or path.resolve().parent != batch_dir or path.name != result['local_name']:
+                        raise ValueError(f'Unsafe dataset cleanup path: {path}')
+                    shutil.rmtree(path)
+                    result['cleanup'] = 'done'
+                except Exception as error:
+                    result.update(cleanup='failed', cleanup_error=str(error))
+                atomic_json(report_dir / 'report.json', dict(batch=args.batch_id, results=results,
+                                                            published_paths=sorted(set(published))))
+    return int(any(row['status'] == 'failed' or row.get('cleanup') == 'failed' for row in results))
 
 
 if __name__ == '__main__':
