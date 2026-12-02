@@ -3,7 +3,6 @@
 import argparse
 from copy import deepcopy
 from datetime import datetime
-import hashlib
 import json
 import logging
 from pathlib import Path
@@ -18,16 +17,9 @@ import pyarrow.parquet as pq
 
 
 CHEST = {
-    "lf_chest_fisheye": "observation.images.head_left_rectified",
-    "rf_chest_fisheye": "observation.images.head_right_rectified",
+    "lf_chest_fisheye": "observation.images.chest_left_rectified",
+    "rf_chest_fisheye": "observation.images.chest_right_rectified",
 }
-HANDS = {
-    "ldl_hand_fisheye": "observation.images.wrist_left",
-    "ldr_hand_fisheye": "observation.images.wrist_left_secondary",
-    "rdl_hand_fisheye": "observation.images.wrist_right",
-    "rdr_hand_fisheye": "observation.images.wrist_right_secondary",
-}
-CAMERAS = {**CHEST, **HANDS}
 MASTER_SCHEMA = pa.schema([
     ("timestamp", pa.float64()),
     ("episode_index", pa.int64()),
@@ -36,6 +28,7 @@ MASTER_SCHEMA = pa.schema([
     ("task_index", pa.int64()),
 ])
 IMAGE_DIMENSIONS = ["height", "width", "channel"]
+POSE_DIMENSIONS = ["x", "y", "z", "qx", "qy", "qz", "qw"]
 HAND_POINTS = ["base", "palm"] + [
     f"{finger}{joint}"
     for finger in ("thumb", "index", "middle", "ring", "pinky")
@@ -43,11 +36,95 @@ HAND_POINTS = ["base", "palm"] + [
 ]
 VIDEO_PATH = "videos/chunk-000/{key}/episode_000000.mp4"
 EPISODE_PATH = "data/chunk-000/episode_000000"
+INFO_FIELDS = (
+    "codebase_version", "robot_type", "master_feature", "fps", "total_episodes", "total_frames",
+    "total_tasks", "total_videos", "total_chunks", "chunks_size", "data_files_size_in_mb",
+    "video_files_size_in_mb", "splits", "data_path", "index_path", "video_path",
+)
+INDEX_INFO_FIELDS = ("timestamp", "frame_index", "episode_index", "index", "task_index")
+VIDEO_INFO_FIELDS = ("video.fps", "video.codec", "video.pix_fmt", "video.is_depth_map", "has_audio")
 logger = logging.getLogger(__name__)
 
 
 def write_json(path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def format_dataset_info(info):
+    ordered = {key: info[key] for key in INFO_FIELDS if key in info}
+    ordered.update({key: value for key, value in info.items() if key not in ordered and key != "features"})
+    ordered["fps"] = float(info["fps"])
+
+    features = info["features"]
+    ordered_features = {}
+    for key in CHEST.values():
+        spec = features[key]
+        video_info = {field: spec["info"][field] for field in VIDEO_INFO_FIELDS}
+        video_info["video.fps"] = float(video_info["video.fps"])
+        ordered_features[key] = dict(dtype="video", shape=spec["shape"], names=IMAGE_DIMENSIONS,
+                                     fps=video_info["video.fps"], info=video_info)
+    for side in ("left", "right"):
+        key = f"observation.raw_hand_{side}_points"
+        ordered_features[key] = features[key]
+    ordered_features.update({key: spec for key, spec in features.items()
+                             if key not in ordered_features and key not in INDEX_INFO_FIELDS})
+    ordered_features.update({key: features[key] for key in INDEX_INFO_FIELDS})
+    ordered["features"] = ordered_features
+    return ordered
+
+
+def write_checked_table(path, table):
+    pq.write_table(table, path)
+    if not pq.read_table(path).equals(table):
+        raise ValueError(f"Parquet round-trip failed for {path}")
+
+
+def write_chest_pose_groups(dataset, features, fps):
+    data, meta = dataset / EPISODE_PATH, dataset / "meta"
+    stats_path = meta / "stats.json"
+    episode_stats_path = meta / "episodes_stats.jsonl"
+    stats = json.loads(stats_path.read_text(encoding="utf-8"))
+    episode_stats = json.loads(episode_stats_path.read_text(encoding="utf-8"))
+    timeline = ["timestamp", "episode_index"]
+
+    for source_key, prefix in (("observation.state", "observation"), ("action", "action")):
+        spec = features[source_key]
+        source_names = spec["names"]
+        table = pq.read_table(data / f"{source_key}.parquet")
+        if table.column_names != [*timeline, *source_names]:
+            raise ValueError(f"Parquet columns differ from declared dimensions: {source_key}")
+        groups = {}
+        remaining = list(source_names)
+        for side, camera in zip(("left", "right"), CHEST, strict=True):
+            columns = [f"{camera}.{dimension}" for dimension in POSE_DIMENSIONS]
+            source_columns = {name for name in source_names if name.startswith(f"{camera}.")}
+            if source_columns != set(columns):
+                raise ValueError(f"Expected seven {camera} pose coordinates in {source_key}")
+            remaining = [name for name in remaining if name not in source_columns]
+            groups[f"{prefix}.camera_pose_{side}"] = (columns, POSE_DIMENSIONS, {
+                "fps": float(fps), "source_camera": camera, "source_feature": source_key,
+                "quaternion_order": "xyzw", "rectification_transform_applied": False,
+            })
+        groups[source_key] = (remaining, remaining, {})
+
+        for key, (columns, names, metadata) in groups.items():
+            grouped = table.select([*timeline, *columns]).rename_columns([*timeline, *names])
+            write_checked_table(data / f"{key}.parquet", grouped)
+            features[key] = {**spec, **metadata, "names": names, "shape": [len(names)]}
+            indices = [source_names.index(column) for column in columns]
+            for stats_by_feature in (stats, episode_stats["stats"]):
+                source_stats = stats_by_feature[source_key]
+                stats_by_feature[key] = {
+                    **source_stats,
+                    **{name: [source_stats[name][i] for i in indices]
+                       for name in ("min", "max", "mean", "std")},
+                }
+            logger.info("Chest pose grouping: %s -> %s, %s rows, %s dimensions",
+                        source_key, key, len(grouped), len(names))
+
+    write_json(stats_path, stats)
+    episode_stats_path.write_text(json.dumps(episode_stats, ensure_ascii=False, allow_nan=False) + "\n",
+                                  encoding="utf-8")
 
 
 def write_raw_hand_points(dataset, features, fps):
@@ -69,10 +146,7 @@ def write_raw_hand_points(dataset, features, fps):
         points = state.select(["timestamp", "episode_index", *source_names])
         points = points.rename_columns(["timestamp", "episode_index", *names])
         values = np.column_stack([points[name].to_numpy() for name in names])
-        target = data / f"{key}.parquet"
-        pq.write_table(points, target)
-        if not pq.read_table(target).equals(points):
-            raise ValueError(f"Parquet round-trip failed for {key}")
+        write_checked_table(data / f"{key}.parquet", points)
         features[key] = {
             "dtype": values.dtype.name, "shape": [len(names)], "names": names,
             "fps": float(fps), "coordinate_frame": f"source_{side}_hand_local",
@@ -89,14 +163,6 @@ def write_raw_hand_points(dataset, features, fps):
     write_json(stats_path, stats)
     episode_stats_path.write_text(json.dumps(episode_stats, ensure_ascii=False, allow_nan=False) + "\n",
                                   encoding="utf-8")
-
-
-def sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.digest()
 
 
 def stereo(calibration, size):
@@ -196,25 +262,12 @@ def verify_video(path, size, fps, count, ffprobe="ffprobe"):
                 raise ValueError(f"Cannot decode frame {frame} in {path}")
     finally:
         reader.release()
-    return {"video.width": size[0], "video.height": size[1], "video.codec": probe["codec_name"],
-            "video.pix_fmt": probe["pix_fmt"], "video.fps": fps, "video.channels": 3,
+    return {"video.fps": fps, "video.codec": probe["codec_name"], "video.pix_fmt": probe["pix_fmt"],
             "video.is_depth_map": False, "has_audio": any(s["codec_type"] == "audio" for s in streams)}
-
-
-def camera_feature(raw, spec, video_info):
-    feature = {**spec, "names": IMAGE_DIMENSIONS, "info": video_info,
-               "fps": video_info["video.fps"], "source_camera": raw,
-               "camera_model": "rectified_pinhole" if raw in CHEST else "source_fisheye"}
-    feature.pop("video_info", None)
-    return feature
 
 
 def write_calibration(source, stage, output, calibration, params, size, fps, count, translation_unit):
     cal = stage / "calibrations"
-    for primary, secondary in (("ldl_hand_fisheye", "ldr_hand_fisheye"), ("rdl_hand_fisheye", "rdr_hand_fisheye")):
-        if (calibration[primary]["parent_frame"] != calibration[secondary]["parent_frame"]
-                or not np.allclose(calibration[primary]["extrinsic"], np.eye(4))):
-            raise ValueError(f"Expected {primary} to anchor the source wrist pair")
     scale = {"m": 1.0, "mm": 0.001}[translation_unit]
     rectified = {key: deepcopy(params[key]) for key in ("R1", "R2", "P1", "P2", "Q")}
     rectified["P2"][0][3] *= scale
@@ -252,8 +305,7 @@ def write_calibration(source, stage, output, calibration, params, size, fps, cou
         "baseline_source_units": params["baseline_source_units"],
         "common_valid_pixel_fraction": params["common_valid_pixel_fraction"],
         "timestamp_provenance": "source shared frame timestamps; independent camera clocks not present",
-        "wrist_primary_basis": "identity extrinsic in each source wrist pair",
-        "source_camera_to_feature": CAMERAS,
+        "source_camera_to_feature": CHEST,
     })
     logger.info("Calibration manifest: metric baseline=%.8f m (%s)", baseline_m, unit_status)
 
@@ -266,6 +318,8 @@ def convert(source, output, translation_unit, ffmpeg="ffmpeg", ffprobe="ffprobe"
     count, fps = info["total_frames"], info["fps"]
     if info["total_episodes"] != 1 or fps != 30:
         raise ValueError("Expected one 30 FPS episode")
+    episode = json.loads((source_meta / "episodes.jsonl").read_text(encoding="utf-8"))
+    episode["tasks"] = [""]
     table = pq.read_table(source / "data/chunk-000/episode_000000.parquet")
     ts = table["timestamp"].to_numpy()
     if (len(ts) != count or not np.isfinite(ts).all() or np.any(np.diff(ts) <= 0)
@@ -284,6 +338,9 @@ def convert(source, output, translation_unit, ffmpeg="ffmpeg", ffprobe="ffprobe"
         meta.mkdir()
         cal.mkdir()
         master = table.select(MASTER_SCHEMA.names).cast(MASTER_SCHEMA)
+        task_index = MASTER_SCHEMA.get_field_index("task_index")
+        master = master.set_column(task_index, MASTER_SCHEMA.field(task_index),
+                                   pa.array(np.zeros(count, dtype=np.int64)))
         pq.write_table(master, data / "master_index.parquet")
         common = {key: master[key] for key in ("timestamp", "episode_index")}
         features = {field.name: {**info["features"][field.name], "dtype": str(field.type).replace("double", "float64")}
@@ -303,39 +360,35 @@ def convert(source, output, translation_unit, ffmpeg="ffmpeg", ffprobe="ffprobe"
             if key != "timestamp_unix_ns":
                 spec["coordinate_frame"] = "supplier convention; unverified"
             features[key] = spec
-            target = data / f"{key}.parquet"
-            pq.write_table(pa.table(columns), target)
-            loaded = pq.read_table(target)
-            if not loaded.equals(pa.table(columns)):
-                raise ValueError(f"Parquet round-trip failed for {key}")
+            write_checked_table(data / f"{key}.parquet", pa.table(columns))
 
-        for name in ("episodes.jsonl", "tasks.jsonl", "episodes_stats.jsonl", "source_info.json", "stats.json"):
+        (meta / "episodes.jsonl").write_text(json.dumps(episode, ensure_ascii=False, allow_nan=False) + "\n",
+                                             encoding="utf-8")
+        (meta / "tasks.jsonl").write_text('{"task_index":0,"task":""}\n', encoding="utf-8")
+        for name in ("episodes_stats.jsonl", "source_info.json", "stats.json"):
             shutil.copy2(source_meta / name, meta / name)
+        write_chest_pose_groups(stage, features, fps)
         write_raw_hand_points(stage, features, fps)
 
-        for index, (raw, key) in enumerate(CAMERAS.items()):
+        for (raw, key), camera_maps in zip(CHEST.items(), maps, strict=True):
             raw_path = source / VIDEO_PATH.format(key=raw)
             video = stage / VIDEO_PATH.format(key=key)
             video.parent.mkdir(parents=True)
-            if raw in CHEST:
-                rectify_video(raw_path, video, maps[index], size, fps, count, ffmpeg)
-            else:
-                shutil.copy2(raw_path, video)
-                if sha256(raw_path) != sha256(video):
-                    raise ValueError(f"Hand video copy failed SHA-256 verification: {raw}")
+            rectify_video(raw_path, video, camera_maps, size, fps, count, ffmpeg)
             video_info = verify_video(video, size, fps, count, ffprobe)
-            features[key] = camera_feature(raw, info["features"][raw], video_info)
+            features[key] = dict(shape=[size[1], size[0], 3], info=video_info)
             pq.write_table(pa.table(common), data / f"{key}.parquet")
             logger.info("Validated %s: %s frames, first/middle/last decode OK", key, count)
 
-        info.update(features=features, master_feature=next(iter(CHEST.values())),
+        info.update(features=features, master_feature=next(iter(CHEST.values())), total_tasks=1,
+                    robot_type="gloves", total_videos=len(CHEST),
                     data_path="data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}/{feature_key}.parquet",
                     index_path="data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}/master_index.parquet",
                     data_files_size_in_mb=100, video_files_size_in_mb=200)
-        write_json(meta / "info.json", info)
+        write_json(meta / "info.json", format_dataset_info(info))
         write_calibration(source, stage, output, calibration, params, size, fps, count, translation_unit)
         if not pq.read_table(data / "master_index.parquet").equals(master):
-            raise ValueError("Master index differs from source")
+            raise ValueError("Master index Parquet round-trip failed")
         if output.exists() or output.is_symlink():
             raise FileExistsError(output)
         stage.rename(output)

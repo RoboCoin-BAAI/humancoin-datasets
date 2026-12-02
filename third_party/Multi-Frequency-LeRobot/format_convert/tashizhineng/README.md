@@ -18,16 +18,20 @@
 - `--ffmpeg` 指定编码器路径。脚本优先使用同目录的 `ffprobe`，其次从 `PATH` 查找。
 - `--translation-unit` 可选 `m` 或 `mm`。省略时沿用测试样例的米制假设，并写入日志和标定来源说明。正式批量转换前确认供应商的外参方向和平移单位。
 
-当前脚本适用于本次验证的单 episode、30 FPS、1920×1536 六路鱼眼数据。输入样例应包含 `meta/info.json`、`meta/camera_calibration.json`、源 Parquet 和六路 MP4。
+当前脚本适用于本次验证的单 episode、30 FPS、1920×1536 胸部双目鱼眼数据。输入样例应包含 `meta/info.json`、`meta/camera_calibration.json`、源 Parquet 和胸部左右目的 MP4。
 
 ## 转换结果
 
 | 输出 | 内容 |
 | --- | --- |
-| `videos/` | 前视左右目去畸变并做立体校正，生成 `head_left_rectified`、`head_right_rectified`。四路腕部鱼眼原样保留，命名为 `wrist_left`、`wrist_left_secondary`、`wrist_right`、`wrist_right_secondary`。 |
-| `data/` | `master_index.parquet`、各路视频时间戳，以及独立的 `observation.state`、`action`、`timestamp_unix_ns` 和左右手点 Parquet。 |
-| `meta/` | `info.json`、episode 和任务元数据，以及左右手点的全局和单 episode 统计。索引类型与京东参考样例一致。 |
+| `videos/` | 胸部左右目去畸变并做立体校正，输出 `observation.images.chest_left_rectified` 和 `observation.images.chest_right_rectified` 两路视频。 |
+| `data/` | `master_index.parquet`、各路视频时间戳，以及独立的 `observation.state`、`action`、胸部位姿、`timestamp_unix_ns` 和左右手点 Parquet。 |
+| `meta/` | `info.json` 的 `robot_type` 为 `gloves`。包含 episode 和任务元数据，以及胸部位姿和左右手点的全局和单 episode 统计。 |
 | `calibrations/` | 京东结构的 `dataset_manifest.json` 和包含 `R1/R2/P1/P2/Q` 的 `rectify_params.yaml`，外加源相机标定与 `source_geometry.json`。 |
+
+每条样例输出一个空任务。`tasks.jsonl` 中的 `task` 是空字符串，`episodes.jsonl` 中的 `tasks` 是 `[""]`，每帧的 `task_index` 都是 `0`。
+
+胸部左右目位姿分别从 `observation.state` 和 `action` 中拆出，生成 `observation.camera_pose_left`、`observation.camera_pose_right`、`action.camera_pose_left` 和 `action.camera_pose_right`。每个特征有 7 维，顺序为 `x, y, z, qx, qy, qz, qw`。位姿沿用供应商坐标约定。拆分后的样例 `observation.state` 为 174 维，`action` 为 170 维。
 
 每条样例在 `data/chunk-000/episode_000000/` 下分别生成 `observation.raw_hand_left_points.parquet` 和 `observation.raw_hand_right_points.parquet`。每行先写 `timestamp`、`episode_index`，再写每点的 `x, y, z`，共 66 个坐标值。点序为 `base`、`palm`，然后是拇指、食指、中指、无名指、小指，每指依次保留 3 个源关节点和 1 个指尖点。坐标沿用供应商的手部局部参考系。维度、点序、来源及单位的确认状态记录在 `meta/info.json`。
 
@@ -43,3 +47,18 @@
 ```
 
 通过时显示 `HumanCOIN load check passed`。这一步验证能否读取首、中、末帧。模型标注、深度推理和手部点投影精度由各自的步骤验收。
+
+## KS3 上传
+
+`--batch-dir` 接受已转换的单条 `worldcode_*` 目录或包含这些目录的批次。目标路径为 `发布前缀/l1_{area}_{common_task_name}_{宽}x{高}_{fps}fps_{views}views/worldcode_*/`。
+
+```bash
+python -m humancoin_datasets.upload_data.tashizhineng.run \
+  --batch-dir "$HOME/data/tashizhineng_humancoin/batch_0000001" \
+  --destination "$TASHIZHINENG_KS3_DESTINATION" \
+  --dry-run
+```
+
+将 `TASHIZHINENG_KS3_DESTINATION` 设为它石的 `ks3://桶名/发布前缀/`。发布分组使用标注里的 `scene_classification.area` 和 `common_task_name`，标注缺失时用 `--area` 和 `--common-task-name` 提供。分辨率和帧率来自左目视频特征，视角数统计彩色视频。
+
+`--dry-run` 在本地检查转换元数据并打印目标目录。正式上传时去掉 `--dry-run`，可用 `--ks3-tool` 和 `--ks3-config` 指定本机的 KS3 客户端及配置。入口会先做 HumanCOIN 读回，再上传并逐个核对对象大小。
