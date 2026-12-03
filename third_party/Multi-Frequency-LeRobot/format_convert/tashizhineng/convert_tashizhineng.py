@@ -16,8 +16,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-REPO = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from format_convert.field_naming import HAND_LANDMARK_NAMES
 
 
@@ -124,10 +123,9 @@ def write_observations(data, table, state_names, timeline, features, fps):
             "rectification_transform_applied": False,
         })
 
-    dimensions = [(name, source, axis) for name, source in HAND_POINTS.items() for axis in "xyz"]
-    names = [f"{name}_{axis}" for name, _, axis in dimensions]
+    names = [f"{name}_{axis}" for name in HAND_POINTS for axis in "xyz"]
     for side in ("left", "right"):
-        columns = [f"{side}_skeleton.{source}.{axis}" for _, source, axis in dimensions]
+        columns = [f"{side}_skeleton.{source}.{axis}" for source in HAND_POINTS.values() for axis in "xyz"]
         groups[f"observation.{side}_hand_points"] = (columns, names, {
             "coordinate_frame": f"source_{side}_hand_local",
             "coordinate_unit": "unverified",
