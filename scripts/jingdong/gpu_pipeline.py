@@ -67,9 +67,15 @@ def run_batch(args, batch, selected=None):
     with lock(directory / '.lock'):
         state = json.loads(path.read_text()) if path.exists() else {}
         if state and state.get('signature') != signature:
-            if not args.restart:
+            previous = state.get('stages', {})
+            download_only = (not (set(previous) - {'download'}) and
+                             previous.get('download', {}).get('command') == jobs['download'])
+            if not args.restart and not download_only:
                 raise ValueError(f'Parameters changed for {batch}; use --restart to rerun stages')
-            state = {}
+            if not download_only:
+                state = {}
+            else:
+                print(f'{batch}: updated GPU parameters; retaining download progress', flush=True)
         if args.restart and (selected is None or 'download' in selected):
             state = {}
         state.update(batch=batch, signature=signature)
