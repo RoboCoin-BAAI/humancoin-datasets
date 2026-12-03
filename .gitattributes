@@ -1,8 +1,8 @@
-third_party/ego_hands_pose/video_reconstruction/**.py text eol=lf
-third_party/ego_hands_pose/video_reconstruction/**.json text eol=lf
-third_party/ego_hands_pose/video_reconstruction/**.md text eol=lf
-third_party/ego_hands_pose/video_reconstruction/**.toml text eol=lf
-third_party/ego_hands_pose/video_reconstruction/**.txt text eol=lf
-third_party/ego_hands_pose/video_reconstruction/**.sh text eol=lf
-third_party/ego_hands_pose/video_reconstruction/**.yaml text eol=lf
-third_party/ego_hands_pose/video_reconstruction/**.yml text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.py text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.json text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.md text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.toml text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.txt text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.sh text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.yaml text eol=lf
+third_party/ego_hands_pose/video_reconstruction/**/*.yml text eol=lf
