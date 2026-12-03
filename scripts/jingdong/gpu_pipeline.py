@@ -31,7 +31,7 @@ def commands(args, batch):
              '--encode-threads', args.encode_threads, '--cpu-threads', args.cpu_threads,
              '--ffmpeg', args.ffmpeg, '--no-save-vis']
     hands = [args.hand_python, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run',
-             '--source', source, '--model-root', args.hand_model_root, '--device', 'cuda:' + args.gpu,
+             '--source', source, '--model-root', args.hand_model_root, '--gpus', args.gpu,
              '--window-batch-size', args.hand_window_batch_size, '--precision', args.hand_precision,
              '--ffmpeg', args.ffmpeg]
     gaze = [args.gaze_python, '-u', args.gaze_root / 'scripts/predict_l1.py',
@@ -117,7 +117,7 @@ def main():
     p.add_argument('--python', default='/opt/ego/bin/python')
     p.add_argument('--hand-python', default='/opt/ego-hands/bin/python')
     p.add_argument('--gaze-python', default='/opt/gaze/bin/python')
-    p.add_argument('--gpu', default='0', help='One physical GPU ID for all stages')
+    p.add_argument('--gpu', default='0', help='Physical GPU IDs for all stages, e.g. 0,1,2')
     p.add_argument('--jobs', type=int, default=16)
     p.add_argument('--scale', type=float, default=0.4)
     p.add_argument('--depth-batch-size', type=int, default=4)
@@ -148,7 +148,11 @@ def main():
         if args.start_batch is None or args.end_batch is None or not 1 <= args.start_batch <= args.end_batch:
             p.error('Supply --batch-id or a valid --start-batch / --end-batch range')
         batches = [batch_name(str(i)) for i in range(args.start_batch, args.end_batch + 1)]
-    if not args.gpu.isdigit() or not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
+    devices = [value.strip() for value in args.gpu.split(',')]
+    if any(not value.isdigit() for value in devices) or len(set(devices)) != len(devices):
+        p.error('--gpu must contain unique numeric GPU IDs')
+    args.gpu = ','.join(devices)
+    if not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
             args.encode_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_workers, args.gaze_steps) < 1:
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:
