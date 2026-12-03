@@ -68,7 +68,8 @@ def comparable(command):
             if value is not None and float(value) != 1.0:
                 result.extend((token, value))
             continue
-        if token in ('--encode-threads', '--encode-frame-threads', '--hevc12-preset'):
+        if token in ('--encode-threads', '--encode-frame-threads', '--hevc12-preset',
+                     '--batch-size', '--window-batch-size'):
             next(iterator, None)
         elif token != '--skip-existing':
             result.append(token)
