@@ -131,7 +131,8 @@ def main():
     p.add_argument('--hand-window-batch-size', type=int, default=1)
     p.add_argument('--hand-precision', choices=['auto', 'bf16', 'fp8'], default='auto')
     p.add_argument('--gaze-root', type=Path, default=REPO / 'gaze_pipeline')
-    p.add_argument('--gaze-workers', type=int, default=4)
+    p.add_argument('--gaze-workers', type=int, default=0,
+                   help='Total gaze process limit; 0 automatically sizes concurrency')
     p.add_argument('--gaze-steps', type=int, default=5)
     p.add_argument('--ffmpeg', default='/opt/ego/bin/ffmpeg')
     p.add_argument('--ks3-tool', default='/opt/ks3/ks3util-2.18')
@@ -153,7 +154,7 @@ def main():
         p.error('--gpu must contain unique numeric GPU IDs')
     args.gpu = ','.join(devices)
     if not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
-            args.encode_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_workers, args.gaze_steps) < 1:
+            args.encode_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:
         setattr(args, key, getattr(args, key).expanduser().resolve())
