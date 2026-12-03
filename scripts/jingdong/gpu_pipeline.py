@@ -29,7 +29,8 @@ def commands(args, batch):
              '--source', source, '--model-root', args.depth_model_root, '--ckpt', args.depth_ckpt,
              '--gpus', args.gpu, '--scale', args.scale, '--num-frames', 'auto',
              '--batch-size', args.depth_batch_size, '--hevc12-preset', args.depth_preset,
-             '--encode-threads', args.encode_threads, '--cpu-threads', args.cpu_threads,
+             '--skip-existing',
+             '--encode-threads', args.encode_threads, '--encode-frame-threads', args.encode_frame_threads, '--cpu-threads', args.cpu_threads,
              '--ffmpeg', args.ffmpeg, '--no-save-vis']
     hands = [args.hand_python, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run',
              '--source', source, '--model-root', args.hand_model_root, '--gpus', args.gpu,
@@ -58,6 +59,17 @@ def commands(args, batch):
     }
 
 
+def comparable(command):
+    result = []
+    iterator = iter(command)
+    for token in iterator:
+        if token in ('--encode-threads', '--encode-frame-threads', '--hevc12-preset'):
+            next(iterator, None)
+        elif token != '--skip-existing':
+            result.append(token)
+    return result
+
+
 def run_batch(args, batch, selected=None):
     directory = args.report_root / batch
     directory.mkdir(parents=True, exist_ok=True)
@@ -70,12 +82,15 @@ def run_batch(args, batch, selected=None):
             previous = state.get('stages', {})
             download_only = (not (set(previous) - {'download'}) and
                              previous.get('download', {}).get('command') == jobs['download'])
-            if not args.restart and not download_only:
+            runtime_only = bool(previous) and all(
+                k in jobs and comparable(v.get('command', [])) == comparable(jobs[k])
+                for k, v in previous.items())
+            if not args.restart and not download_only and not runtime_only:
                 raise ValueError(f'Parameters changed for {batch}; use --restart to rerun stages')
-            if not download_only:
+            if not download_only and not runtime_only:
                 state = {}
             else:
-                print(f'{batch}: updated GPU parameters; retaining download progress', flush=True)
+                print(f'{batch}: updated runtime parameters; retaining completed work', flush=True)
         if args.restart and (selected is None or 'download' in selected):
             state = {}
         state.update(batch=batch, signature=signature)
@@ -171,6 +186,7 @@ def main():
     p.add_argument('--depth-batch-size', type=int, default=4)
     p.add_argument('--depth-preset', default='medium')
     p.add_argument('--encode-threads', type=int, default=8)
+    p.add_argument('--encode-frame-threads', type=int, default=1)
     p.add_argument('--cpu-threads', type=int, default=2)
     model = REPO / 'third_party'
     p.add_argument('--depth-model-root', type=Path, default=model / 'Fast-FoundationStereo')
@@ -204,7 +220,7 @@ def main():
         p.error('--gpu must contain unique numeric GPU IDs')
     args.gpu = ','.join(devices)
     if not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
-            args.encode_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
+            args.encode_threads, args.encode_frame_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:
         setattr(args, key, getattr(args, key).expanduser().resolve())
