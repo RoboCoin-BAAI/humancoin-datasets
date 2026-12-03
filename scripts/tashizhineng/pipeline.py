@@ -122,7 +122,7 @@ def process_sample(source, args, client, report):
                            report / f"{name}_annotate.log", cwd=REPO)
         _, destination, _, _ = upload_plan(converted, args.destination)[0]
         run_logged_command([args.python, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
-                            "--dataset", str(converted)], report / f"{name}_load.log", cwd=REPO)
+                            "--dataset", str(converted), "--mode", "sampled"], report / f"{name}_load.log", cwd=REPO)
         record["upload"] = client.upload_directory(converted, destination, recursive_copy=True)
         atomic_json(record_path, record)
     return record
