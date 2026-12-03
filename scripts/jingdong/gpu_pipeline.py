@@ -27,7 +27,7 @@ def commands(args, batch):
     source = args.data_root / batch
     depth = [args.python, '-u', '-m', 'humancoin_datasets.lerobot_fast_foundation_depth.L1.run',
              '--source', source, '--model-root', args.depth_model_root, '--ckpt', args.depth_ckpt,
-             '--gpus', args.gpu, '--scale', args.scale, '--num-frames', 'auto',
+             '--gpus', args.gpu, '--scale', args.scale, '--output-scale', args.output_scale, '--num-frames', 'auto',
              '--batch-size', args.depth_batch_size, '--hevc12-preset', args.depth_preset,
              '--skip-existing',
              '--encode-threads', args.encode_threads, '--encode-frame-threads', args.encode_frame_threads, '--cpu-threads', args.cpu_threads,
@@ -63,6 +63,11 @@ def comparable(command):
     result = []
     iterator = iter(command)
     for token in iterator:
+        if token == '--output-scale':
+            value = next(iterator, None)
+            if value is not None and float(value) != 1.0:
+                result.extend((token, value))
+            continue
         if token in ('--encode-threads', '--encode-frame-threads', '--hevc12-preset'):
             next(iterator, None)
         elif token != '--skip-existing':
@@ -183,6 +188,7 @@ def main():
     p.add_argument('--gpu', default='0', help='Physical GPU IDs for all stages, e.g. 0,1,2')
     p.add_argument('--jobs', type=int, default=16)
     p.add_argument('--scale', type=float, default=0.4)
+    p.add_argument('--output-scale', type=float, default=1.0)
     p.add_argument('--depth-batch-size', type=int, default=4)
     p.add_argument('--depth-preset', default='medium')
     p.add_argument('--encode-threads', type=int, default=8)
@@ -219,7 +225,7 @@ def main():
     if any(not value.isdigit() for value in devices) or len(set(devices)) != len(devices):
         p.error('--gpu must contain unique numeric GPU IDs')
     args.gpu = ','.join(devices)
-    if not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
+    if not 0 < args.scale <= 1 or not 0 < args.output_scale <= 1 or min(args.jobs, args.depth_batch_size,
             args.encode_threads, args.encode_frame_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:

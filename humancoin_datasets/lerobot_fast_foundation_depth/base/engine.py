@@ -176,7 +176,7 @@ class DepthEngine:
 
         def save(index, rgb, disparity):
             tick = time.perf_counter()
-            depth = backend.disparity_to_depth_original_size(disparity, original_hw=rgb.shape[:2],
+            depth = backend.disparity_to_depth_original_size(disparity, original_hw=tuple(max(1, int(round(size * self.options.get("output_scale", 1.0)))) for size in rgb.shape[:2]),
                 fx=inputs["manifest"]["intrinsics"]["left"]["fx"],
                 baseline_m=inputs["manifest"]["extrinsics"]["baseline_m"], scale=c.scale,
                 min_disp=c.min_disp, max_depth_m=c.max_depth_m)
@@ -194,7 +194,8 @@ class DepthEngine:
                 raise RuntimeError(f"Cannot save depth frame {index}")
             if c.save_vis and backend.should_write_preview_frame(index, start_frame=state["start"], every_n_frames=c.preview_every_n_frames):
                 from .visualization import make_preview
-                panel = make_preview(rgb, depth, near=self.options.get("vis_min_depth", .2),
+                preview_depth = cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST) if depth.shape != rgb.shape[:2] else depth
+                panel = make_preview(rgb, preview_depth, near=self.options.get("vis_min_depth", .2),
                     far=self.options.get("vis_max_depth", 1.), mode=self.options.get("vis_mode", "linear"))
                 if preview[0] is None:
                     (work / "vis").mkdir(exist_ok=True)
@@ -241,7 +242,7 @@ class DepthEngine:
             source_manifest=str(inputs["source_manifest"]), camera_feature=inputs["timestamps"].stem,
             processed_frames=processed, start=state["start"], requested_start=c.start,
             right_frame_offset=offset, right_index_lookup="right_index = left_index + right_frame_offset",
-            scale=c.scale, valid_iters=c.valid_iters, batch_size=batch_size,
+            scale=c.scale, output_scale=self.options.get("output_scale", 1.0), valid_iters=c.valid_iters, batch_size=batch_size,
             elapsed_s=elapsed, fps=len(processed) / elapsed, timings=stats, synchronization_checked=False,
             timestamp_lookup="source_timestamps.parquet row indexed by original frame number")
         report["depth_storage"] = (dict(file="depth_hevc12.mp4", mask_file="valid_mask_ffv1.mkv", container="mp4", crf=0,
