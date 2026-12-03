@@ -34,6 +34,7 @@ def main(argv=None):
     p.add_argument("--ffmpeg", default="ffmpeg")
     p.add_argument("--hevc12-preset", default="medium")
     p.add_argument("--encode-threads", type=int, default=2)
+    p.add_argument("--encode-frame-threads", type=int, default=1, help="Concurrent x265 frames")
     p.add_argument("--save-vis", action=argparse.BooleanOptionalAction, default=False,
                    help="Enable preview video explicitly (default: disabled); overrides YAML")
     p.add_argument("--preview-every-n-frames", type=int, default=None)
@@ -52,7 +53,7 @@ def main(argv=None):
         p.error("valid-iters must be positive")
     if args.start < 0 or (args.num_frames != "auto" and (not args.num_frames.isdigit() or int(args.num_frames) < 1)):
         p.error("start must be nonnegative; num-frames must be auto or a positive integer")
-    if min(args.prefetch, args.write_queue, args.cpu_threads, args.encode_threads) < 1:
+    if min(args.prefetch, args.write_queue, args.cpu_threads, args.encode_threads, args.encode_frame_threads) < 1:
         p.error("prefetch, write-queue and cpu-threads must be positive")
     if args.batch_size < 1:
         p.error("batch-size must be positive")
@@ -105,7 +106,7 @@ def main(argv=None):
             ckpt=str(args.ckpt.resolve()) if args.ckpt else None, num_frames=args.num_frames, start=args.start,
             batch_size=args.batch_size, prefetch=args.prefetch, write_queue=args.write_queue, cpu_threads=args.cpu_threads,
             depth_format=args.depth_format, ffmpeg=args.ffmpeg, hevc12_preset=args.hevc12_preset,
-            encode_threads=args.encode_threads, save_vis=args.save_vis,
+            encode_threads=args.encode_threads, encode_frame_threads=args.encode_frame_threads, save_vis=args.save_vis,
             valid_iters=args.valid_iters, scale=args.scale, preview_every_n_frames=args.preview_every_n_frames,
             vis_min_depth=args.vis_min_depth, vis_max_depth=args.vis_max_depth, vis_mode=args.vis_mode,
             right_frame_offset=args.right_frame_offset)

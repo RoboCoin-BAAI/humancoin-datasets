@@ -29,7 +29,7 @@ def commands(args, batch):
              '--source', source, '--model-root', args.depth_model_root, '--ckpt', args.depth_ckpt,
              '--gpus', args.gpu, '--scale', args.scale, '--num-frames', 'auto',
              '--batch-size', args.depth_batch_size, '--hevc12-preset', args.depth_preset,
-             '--encode-threads', args.encode_threads, '--cpu-threads', args.cpu_threads,
+             '--encode-threads', args.encode_threads, '--encode-frame-threads', args.encode_frame_threads, '--cpu-threads', args.cpu_threads,
              '--ffmpeg', args.ffmpeg, '--no-save-vis']
     hands = [args.hand_python, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run',
              '--source', source, '--model-root', args.hand_model_root, '--gpus', args.gpu,
@@ -171,6 +171,7 @@ def main():
     p.add_argument('--depth-batch-size', type=int, default=4)
     p.add_argument('--depth-preset', default='medium')
     p.add_argument('--encode-threads', type=int, default=8)
+    p.add_argument('--encode-frame-threads', type=int, default=1)
     p.add_argument('--cpu-threads', type=int, default=2)
     model = REPO / 'third_party'
     p.add_argument('--depth-model-root', type=Path, default=model / 'Fast-FoundationStereo')
@@ -204,7 +205,7 @@ def main():
         p.error('--gpu must contain unique numeric GPU IDs')
     args.gpu = ','.join(devices)
     if not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
-            args.encode_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
+            args.encode_threads, args.encode_frame_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:
         setattr(args, key, getattr(args, key).expanduser().resolve())

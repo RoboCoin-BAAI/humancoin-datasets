@@ -185,7 +185,8 @@ class DepthEngine:
                 if depth_video[0] is None:
                     depth_video[0] = HEVC12Writer(work / "depth_hevc12.mp4", size=(depth.shape[1], depth.shape[0]),
                         fps=state["fps"], max_depth_m=c.max_depth_m, ffmpeg=self.options.get("ffmpeg", "ffmpeg"),
-                        preset=self.options.get("hevc12_preset", "medium"), threads=self.options.get("encode_threads", 4))
+                        preset=self.options.get("hevc12_preset", "medium"), threads=self.options.get("encode_threads", 4),
+                        frame_threads=self.options.get("encode_frame_threads", 1))
                 depth_video[0].write(depth)
             if not video_mode and c.save_npy:
                 np.save(depth_path_for_frame(work, index), depth)
@@ -249,6 +250,7 @@ class DepthEngine:
             width=depth_video[0].size[0], height=depth_video[0].size[1], frames=depth_video[0].count,
             fps=state["fps"], video_index_to_source_index=f"source_index = video_index + {state['start']}")
             if video_mode else dict(format="per_frame_files"))
+        report["encoding_threads"] = dict(pool=self.options.get("encode_threads", 4), frames=self.options.get("encode_frame_threads", 1))
         report["checkpoint_compatibility"] = getattr(self, "compatibility", {})
         report["preview"] = dict(enabled=c.save_vis, every_n_frames=c.preview_every_n_frames,
             min_depth_m=self.options.get("vis_min_depth", .2), max_depth_m=self.options.get("vis_max_depth", 1.),
