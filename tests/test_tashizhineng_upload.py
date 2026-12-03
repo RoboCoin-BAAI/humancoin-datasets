@@ -56,7 +56,8 @@ class TashizhinengUploadTest(unittest.TestCase):
             upload = client.return_value.upload_directory
 
             def upload_after_validation(*args, **kwargs):
-                validate.assert_called_once_with(self.sample, "HumanCOIN/worldcode_sample", self.info)
+                validate.assert_called_once_with(self.sample, "HumanCOIN/worldcode_sample", self.info,
+                                                  mode='sampled')
                 return {"files": 1, "destination_uri": self.target}
 
             upload.side_effect = upload_after_validation

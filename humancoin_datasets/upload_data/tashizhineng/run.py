@@ -105,7 +105,7 @@ def main(argv=None):
     failed = 0
     for sample, destination, info, repo_id in items:
         try:
-            validate_dataset_load(sample, repo_id, info)
+            validate_dataset_load(sample, repo_id, info, mode='sampled')
             receipt = client.upload_directory(sample, destination, recursive_copy=True)
             print(f"Verified {receipt['files']} files at {receipt['destination_uri']}", flush=True)
         except (OSError, ValueError, RuntimeError) as error:
