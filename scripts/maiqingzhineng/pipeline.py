@@ -9,6 +9,8 @@ download, convert, load, quality, annotate, upload.
 ``quality`` is recorded as not configured. Upload groups the clip by area,
 common task, resolution, the top-level integer fps and view count, then
 removes that clip's local data only after its upload has been size-checked.
+When the batch finishes, successful clips are written to
+``final_batch_csv/batch_XXXXXXX.csv`` and uploaded under the destination root.
 """
 
 import argparse
@@ -32,6 +34,7 @@ from humancoin_datasets.download_data.maiqingzhineng.download import download_cl
 from humancoin_datasets.download_data.maiqingzhineng.inventory import (
     CLIP_NAME, SESSION_NAME, local_directory_name)
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
+from humancoin_datasets.upload_data.maiqingzhineng.final_batches import from_records, publish
 from humancoin_datasets.upload_data.maiqingzhineng.run import UPLOAD_EXCLUDE, plan as upload_plan
 from humancoin_datasets.annotation_tasks import sync_task
 
@@ -289,6 +292,10 @@ def main(argv=None):
                 atomic_json(report / "summary.json", dict(
                     batch=args.batch_id, total=len(paths), processed=len(results),
                     done=sum(result.get("status") == "done" for result in results), results=results))
+        rows = from_records(report)
+        if rows:
+            publish(rows, args.batch_id, args.destination,
+                    args.report_root / "final_batch_csv", client)
         return int(any(result.get("status") != "done" for result in results))
 
 

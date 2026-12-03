@@ -7,6 +7,9 @@ Resolution and the left-video check come from
 ``observation.images.head_left_rectified``. The ``fps`` in that directory is the top-level value in ``meta/info.json``.
 Conversion writes that value as 30. ``views`` counts video features.
 The clip directory is one flat folder, not ``{session}/{clip}``.
+After the batch upload, successful clips are recorded in
+``final_batch_csv/batch_XXXXXXX.csv``: the original clip URI comes from that
+batch's inventory CSV, and the final URI is the published dataset.
 """
 
 import argparse
@@ -14,12 +17,19 @@ import json
 import math
 from pathlib import Path
 import re
+import tempfile
 
+from humancoin_datasets.download_data.base.batch import batch_name
+from humancoin_datasets.download_data.maiqingzhineng.download import read_clip_batch
 from humancoin_datasets.download_data.maiqingzhineng.inventory import (
-    CLIP_NAME, SESSION_NAME, split_local_directory_name)
+    CLIP_NAME, SESSION_NAME, local_directory_name, split_local_directory_name)
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.maiqingzhineng.check_load import validate_dataset_load
+from humancoin_datasets.upload_data.maiqingzhineng.final_batches import publish
 from humancoin_datasets.annotation_tasks import sync_task
+
+
+SOURCE = "ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/maiqingzhineng/"
 
 
 LABEL = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*\Z")
@@ -144,14 +154,45 @@ def plan(batch, destination):
     return items
 
 
+def batch_id_for(batch_dir, explicit):
+    inferred = batch_dir.name if batch_dir.name.startswith("batch_") else batch_dir.parent.name
+    return batch_name(explicit or inferred)
+
+
+def inventory_sources(client, source, batch):
+    """Map ``{session}_{clip}`` to the original clip URI listed for this batch."""
+    uri = prefix(source) + "batch_csv/" + batch + ".csv"
+    with tempfile.TemporaryDirectory() as temporary:
+        downloaded = Path(temporary) / (batch + ".csv")
+        client.copy(uri, str(downloaded))
+        matches = [item for item in client.objects(uri) if item["uri"] == uri]
+        if len(matches) != 1 or matches[0]["size"] != downloaded.stat().st_size:
+            raise RuntimeError("Batch CSV size verification failed")
+        paths = read_clip_batch(downloaded)
+    mapping = {}
+    for source_uri in paths:
+        name = local_directory_name(source_uri)
+        if name in mapping:
+            raise ValueError(f"Duplicate clip in batch CSV: {name}")
+        mapping[name] = source_uri
+    return mapping
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch-dir", required=True, type=Path)
     parser.add_argument("--destination", required=True, help="KS3 publication root")
+    parser.add_argument("--source", default=SOURCE,
+                        help="Original KS3 root containing batch_csv/")
+    parser.add_argument("--batch-id", help="Batch ID when batch-dir is not named batch_XXXXXXX")
     parser.add_argument("--ks3-tool", type=Path, default=default_tool())
     parser.add_argument("--ks3-config", type=Path, default=default_config())
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    try:
+        batch = batch_id_for(args.batch_dir, args.batch_id)
+    except argparse.ArgumentTypeError as error:
+        parser.error(str(error))
     # Build the whole batch plan before any remote writes.
     items = plan(args.batch_dir, args.destination)
     for item in items:
@@ -160,7 +201,9 @@ def main(argv=None):
         return 0
     client = KS3(args.ks3_tool, args.ks3_config)
     report_path = args.batch_dir.expanduser().resolve().with_name(args.batch_dir.name + "_upload.json")
-    results = []
+    previous = json.loads(report_path.read_text(encoding="utf-8")) if report_path.exists() else {}
+    results = [row for row in previous.get("results", [])
+               if row.get("status") == "done" and row.get("destination", "").startswith(prefix(args.destination))]
     failed = 0
     for item in items:
         local = Path(item["local"])
@@ -175,9 +218,27 @@ def main(argv=None):
         except Exception as error:
             failed += 1
             result.update(status="failed", error=str(error))
+        if result["status"] == "done":
+            results = [row for row in results if row["local"] != result["local"]]
+        elif any(row["local"] == result["local"] and row["status"] == "done" for row in results):
+            # A later failed retry does not invalidate an earlier verified upload.
+            atomic_json(report_path, dict(results=results, failed=failed, total=len(items)))
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            continue
         results.append(result)
         atomic_json(report_path, dict(results=results, failed=failed, total=len(items)))
         print(json.dumps(result, ensure_ascii=False), flush=True)
+    done = [row for row in results if row.get("status") == "done"]
+    if done:
+        mapping = inventory_sources(client, args.source, batch)
+        rows = []
+        for row in done:
+            session, clip = dataset_identity(Path(row["local"]))
+            name = session + "_" + clip
+            if name not in mapping:
+                raise ValueError(f"Uploaded clip is not in {batch}: {name}")
+            rows.append((mapping[name], row["destination"]))
+        publish(rows, batch, args.destination, report_path.parent / "final_batch_csv", client)
     return int(failed > 0)
 
 
