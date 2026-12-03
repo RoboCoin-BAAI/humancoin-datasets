@@ -34,6 +34,7 @@ def commands(args, batch):
              '--ffmpeg', args.ffmpeg, '--no-save-vis']
     hands = [args.hand_python, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run',
              '--source', source, '--model-root', args.hand_model_root, '--gpus', args.gpu,
+             '--workers-per-gpu', args.hand_workers_per_gpu,
              '--window-batch-size', args.hand_window_batch_size, '--precision', args.hand_precision,
              '--ffmpeg', args.ffmpeg]
     gaze = [args.gaze_python, '-u', args.gaze_root / 'scripts/predict_l1.py',
@@ -69,7 +70,7 @@ def comparable(command):
                 result.extend((token, value))
             continue
         if token in ('--encode-threads', '--encode-frame-threads', '--hevc12-preset',
-                     '--batch-size', '--window-batch-size'):
+                     '--batch-size', '--window-batch-size', '--workers-per-gpu'):
             next(iterator, None)
         elif token != '--skip-existing':
             result.append(token)
@@ -200,6 +201,7 @@ def main():
     p.add_argument('--depth-ckpt', type=Path, default=model / 'Fast-FoundationStereo/weights/23-36-37/model_best_bp2_serialize.pth')
     p.add_argument('--hand-model-root', type=Path, default=model / 'ego_hands_pose/video_reconstruction')
     p.add_argument('--hand-window-batch-size', type=int, default=1)
+    p.add_argument('--hand-workers-per-gpu', type=int, default=1)
     p.add_argument('--hand-precision', choices=['auto', 'bf16', 'fp8'], default='auto')
     p.add_argument('--gaze-root', type=Path, default=REPO / 'gaze_pipeline')
     p.add_argument('--gaze-workers', type=int, default=0,
@@ -227,7 +229,8 @@ def main():
         p.error('--gpu must contain unique numeric GPU IDs')
     args.gpu = ','.join(devices)
     if not 0 < args.scale <= 1 or not 0 < args.output_scale <= 1 or min(args.jobs, args.depth_batch_size,
-            args.encode_threads, args.encode_frame_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
+            args.encode_threads, args.encode_frame_threads, args.cpu_threads, args.hand_window_batch_size,
+            args.hand_workers_per_gpu, args.gaze_steps) < 1 or args.gaze_workers < 0:
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:
         setattr(args, key, getattr(args, key).expanduser().resolve())
