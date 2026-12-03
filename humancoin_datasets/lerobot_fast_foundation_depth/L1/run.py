@@ -46,6 +46,7 @@ def main(argv=None):
     p.add_argument("--sessions-file", type=Path, help="JSON list of selected session paths")
     p.add_argument("--valid-iters", type=int, default=None, help="Inference iterations; overrides YAML")
     p.add_argument("--scale", type=float, default=None, help="Inference image scale in (0, 1]; overrides YAML")
+    p.add_argument('--skip-existing', action='store_true', help='Reuse complete full-frame depth matching inference settings')
     args = p.parse_args(argv)
     if args.scale is not None and (not math.isfinite(args.scale) or not 0 < args.scale <= 1):
         p.error("scale must be finite and in (0, 1]")
@@ -95,9 +96,27 @@ def main(argv=None):
     if args.engine == "throughput":
         from humancoin_datasets.lerobot_fast_foundation_depth.base.throughput import run_jobs
         jobs, invalid = [], 0
+        if args.skip_existing:
+            import yaml
+            settings = yaml.safe_load(args.config.read_text(encoding='utf-8'))['parameters']
+            expected_scale = args.scale if args.scale is not None else settings['scale']
+            expected_iters = args.valid_iters if args.valid_iters is not None else settings['valid_iters']
         for session in sessions:
             try:
                 for episode in plan_session(session):
+                    if args.skip_existing and args.start == 0 and args.num_frames == 'auto' and args.right_frame_offset == 0:
+                        from humancoin_datasets.lerobot_fast_foundation_depth.base.reuse import existing_valid
+                        output = Path(episode['output'])
+                        try:
+                            report = json.loads((output / 'lerobot_depth.json').read_text())
+                            unchanged = all(Path(episode[key]).stat().st_mtime <= (output / 'lerobot_depth.json').stat().st_mtime
+                                            for key in ('left_video', 'right_video', 'manifest'))
+                            if (unchanged and report.get('scale') == expected_scale and report.get('valid_iters') == expected_iters
+                                    and existing_valid(episode, verify_video=False)):
+                                print(json.dumps(dict(session=str(session), episode=episode['episode'], status='reused')), flush=True)
+                                continue
+                        except (OSError, ValueError, KeyError):
+                            pass
                     jobs.append(dict(task_id=len(jobs), session=str(session), episode=episode["episode"]))
             except Exception as exc:
                 invalid += 1
