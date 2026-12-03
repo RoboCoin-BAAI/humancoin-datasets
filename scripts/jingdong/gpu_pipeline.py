@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -31,7 +32,7 @@ def commands(args, batch):
              '--encode-threads', args.encode_threads, '--cpu-threads', args.cpu_threads,
              '--ffmpeg', args.ffmpeg, '--no-save-vis']
     hands = [args.hand_python, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run',
-             '--source', source, '--model-root', args.hand_model_root, '--device', 'cuda:' + args.gpu,
+             '--source', source, '--model-root', args.hand_model_root, '--gpus', args.gpu,
              '--window-batch-size', args.hand_window_batch_size, '--precision', args.hand_precision,
              '--ffmpeg', args.ffmpeg]
     gaze = [args.gaze_python, '-u', args.gaze_root / 'scripts/predict_l1.py',
@@ -57,7 +58,7 @@ def commands(args, batch):
     }
 
 
-def run_batch(args, batch):
+def run_batch(args, batch, selected=None):
     directory = args.report_root / batch
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'state.json'
@@ -66,10 +67,16 @@ def run_batch(args, batch):
     with lock(directory / '.lock'):
         state = json.loads(path.read_text()) if path.exists() else {}
         if state and state.get('signature') != signature:
-            if not args.restart:
+            previous = state.get('stages', {})
+            download_only = (not (set(previous) - {'download'}) and
+                             previous.get('download', {}).get('command') == jobs['download'])
+            if not args.restart and not download_only:
                 raise ValueError(f'Parameters changed for {batch}; use --restart to rerun stages')
-            state = {}
-        if args.restart:
+            if not download_only:
+                state = {}
+            else:
+                print(f'{batch}: updated GPU parameters; retaining download progress', flush=True)
+        if args.restart and (selected is None or 'download' in selected):
             state = {}
         state.update(batch=batch, signature=signature)
         stages = state.setdefault('stages', {})
@@ -77,6 +84,8 @@ def run_batch(args, batch):
             print(f'REUSE {batch}: complete', flush=True)
             return True
         for stage, command in jobs.items():
+            if selected is not None and stage not in selected:
+                continue
             if stages.get(stage, {}).get('status') == 'done':
                 print(f'REUSE {batch}: {stage}', flush=True)
                 continue
@@ -101,9 +110,48 @@ def run_batch(args, batch):
                 if stage == 'download':
                     break
                 # Later stages handle instances independently; publication verifies every instance.
-        state['status'] = 'done' if all(stages.get(k, {}).get('status') == 'done' for k in jobs) else 'failed'
+        state['status'] = ('done' if all(stages.get(k, {}).get('status') == 'done' for k in jobs)
+                           else 'failed' if any(v.get('status') == 'failed' for v in stages.values()) else 'pending')
         atomic_json(path, state)
-        return state['status'] == 'done'
+        return all(stages.get(k, {}).get('status') == 'done' for k in (selected or jobs))
+
+
+def overlapped(args, batches):
+    """Bound transfers to one prefetched batch and one publishing batch."""
+    compute = ('depth', 'hand', 'gaze', 'gaze_check', 'gaze_align')
+    failed = set()
+    def execute(batch, selected):
+        try:
+            return run_batch(args, batch, selected)
+        except Exception as error:
+            print(f'FAILED {batch}: {error}', flush=True)
+            return False
+    with ThreadPoolExecutor(max_workers=1) as downloads, ThreadPoolExecutor(max_workers=1) as uploads:
+        pending = downloads.submit(execute, batches[0], ('download',))
+        publishing = None
+        for index, batch in enumerate(batches):
+            ready = pending.result()
+            pending = (downloads.submit(execute, batches[index + 1], ('download',))
+                       if index + 1 < len(batches) else None)
+            if not ready:
+                failed.add(batch)
+                break
+            if not execute(batch, compute):
+                failed.add(batch)
+            if publishing is not None:
+                old_batch, future = publishing
+                if not future.result():
+                    failed.add(old_batch)
+                    # Retain current/prefetched batches and stop before accumulating more data.
+                    print('Publication failed; stopping new batches to limit local disk usage', flush=True)
+                    break
+                publishing = None
+            publishing = (batch, uploads.submit(execute, batch, ('publish',)))
+        if publishing is not None:
+            batch, future = publishing
+            if not future.result():
+                failed.add(batch)
+    return int(bool(failed))
 
 
 def main():
@@ -117,7 +165,7 @@ def main():
     p.add_argument('--python', default='/opt/ego/bin/python')
     p.add_argument('--hand-python', default='/opt/ego-hands/bin/python')
     p.add_argument('--gaze-python', default='/opt/gaze/bin/python')
-    p.add_argument('--gpu', default='0', help='One physical GPU ID for all stages')
+    p.add_argument('--gpu', default='0', help='Physical GPU IDs for all stages, e.g. 0,1,2')
     p.add_argument('--jobs', type=int, default=16)
     p.add_argument('--scale', type=float, default=0.4)
     p.add_argument('--depth-batch-size', type=int, default=4)
@@ -131,7 +179,8 @@ def main():
     p.add_argument('--hand-window-batch-size', type=int, default=1)
     p.add_argument('--hand-precision', choices=['auto', 'bf16', 'fp8'], default='auto')
     p.add_argument('--gaze-root', type=Path, default=REPO / 'gaze_pipeline')
-    p.add_argument('--gaze-workers', type=int, default=4)
+    p.add_argument('--gaze-workers', type=int, default=0,
+                   help='Total gaze process limit; 0 automatically sizes concurrency')
     p.add_argument('--gaze-steps', type=int, default=5)
     p.add_argument('--ffmpeg', default='/opt/ego/bin/ffmpeg')
     p.add_argument('--ks3-tool', default='/opt/ks3/ks3util-2.18')
@@ -139,6 +188,8 @@ def main():
     p.add_argument('--delete-local', action='store_true')
     p.add_argument('--restart', action='store_true', help='Ignore stage completion records and recompute')
     p.add_argument('--dry-run', action='store_true', help='Print commands without running or uploading')
+    p.add_argument('--overlap-transfers', action=argparse.BooleanOptionalAction, default=True,
+                   help='Prefetch next batch and publish previous batch during GPU processing')
     args = p.parse_args()
     if args.batch_id:
         if args.start_batch is not None or args.end_batch is not None:
@@ -148,11 +199,17 @@ def main():
         if args.start_batch is None or args.end_batch is None or not 1 <= args.start_batch <= args.end_batch:
             p.error('Supply --batch-id or a valid --start-batch / --end-batch range')
         batches = [batch_name(str(i)) for i in range(args.start_batch, args.end_batch + 1)]
-    if not args.gpu.isdigit() or not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
-            args.encode_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_workers, args.gaze_steps) < 1:
+    devices = [value.strip() for value in args.gpu.split(',')]
+    if any(not value.isdigit() for value in devices) or len(set(devices)) != len(devices):
+        p.error('--gpu must contain unique numeric GPU IDs')
+    args.gpu = ','.join(devices)
+    if not 0 < args.scale <= 1 or min(args.jobs, args.depth_batch_size,
+            args.encode_threads, args.cpu_threads, args.hand_window_batch_size, args.gaze_steps) < 1 or args.gaze_workers < 0:
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:
         setattr(args, key, getattr(args, key).expanduser().resolve())
+    if args.overlap_transfers and not args.dry_run:
+        return overlapped(args, batches)
     failed = 0
     for batch in batches:
         if args.dry_run:
