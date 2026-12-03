@@ -32,7 +32,7 @@ def _forget_process(process):
 
 
 class HEVC12Writer:
-    def __init__(self, path, *, size, fps, max_depth_m=4., ffmpeg="ffmpeg", preset="medium", threads=2, lossless=False):
+    def __init__(self, path, *, size, fps, max_depth_m=4., ffmpeg="ffmpeg", preset="medium", threads=2, frame_threads=1, lossless=False):
         from humancoin_datasets.archive_depth_cache.compute import build_hevc12_command
 
         if not 0 < max_depth_m <= 4.095:
@@ -45,7 +45,9 @@ class HEVC12Writer:
         # Keep the legacy archive module unchanged; FFmpeg 9 removed -vsync.
         command[command.index("-vsync")] = "-fps_mode"
         index = command.index("-x265-params") + 1
-        command[index] += f":pools={threads}:frame-threads=1:log-level=error"
+        if threads < 1 or frame_threads < 1:
+            raise ValueError('Encoding thread counts must be positive')
+        command[index] += f":pools={threads}:frame-threads={frame_threads}:log-level=error"
         self.log_path = self.path.with_suffix(".ffmpeg.log")
         self.log = self.log_path.open("wb")
         self.process = None

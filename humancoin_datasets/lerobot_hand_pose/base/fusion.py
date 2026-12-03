@@ -53,6 +53,8 @@ def export_hand_points(prediction, episode, matrix, *, camera=CAMERA, destinatio
     corrected = np.full_like(joints, np.nan)
     matched = set()
     matrix = np.asarray(matrix)
+    info = json.loads((session / 'meta/info.json').read_text(encoding='utf-8'))
+    source_height, source_width = info['features'][camera]['shape'][:2]
     with closing(read_episode_depth(depth_dir, ffmpeg=ffmpeg)) as depths:
         for frame, depth in zip(processed, depths):
             if frame not in by_frame:
@@ -65,13 +67,17 @@ def export_hand_points(prediction, episode, matrix, *, camera=CAMERA, destinatio
                 if not np.isfinite(points).all() or wrist[2] <= 0:
                     continue
                 uv = matrix @ wrist
-                x, y = np.rint(uv[:2] / uv[2]).astype(int)
                 height, width = depth.shape
+                sx, sy = width / source_width, height / source_height
+                pixel = uv[:2] / uv[2]
+                x, y = np.rint((pixel + .5) * [sx, sy] - .5).astype(int)
                 if not (0 <= x < width and 0 <= y < height):
                     continue
-                samples = depth[max(0, y - 5):y + 6, max(0, x - 5):x + 6]
+                rx, ry = max(1, round(5 * sx)), max(1, round(5 * sy))
+                samples = depth[max(0, y - ry):y + ry + 1, max(0, x - rx):x + rx + 1]
                 samples = samples[np.isfinite(samples) & (samples >= .15) & (samples <= 2)]
-                if len(samples) < 25 or np.diff(np.percentile(samples, [10, 90]))[0] > .06:
+                minimum = max(3, round(25 * (2 * rx + 1) * (2 * ry + 1) / 121))
+                if len(samples) < minimum or np.diff(np.percentile(samples, [10, 90]))[0] > .06:
                     continue
                 z = np.median(samples)
                 if abs(z - wrist[2]) <= .25:
