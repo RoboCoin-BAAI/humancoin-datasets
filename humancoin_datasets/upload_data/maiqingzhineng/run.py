@@ -4,8 +4,8 @@
 ``{session}_{clip}`` directories. Each clip is published at
 ``{destination}/l1_{area}_{common_task_name}_{width}x{height}_{fps}fps_{views}views/l1_{area}_{task_name}_{session}_{clip}/``.
 Resolution and the left-video check come from
-``observation.images.head_left_rectified``. The ``fps`` in that directory is
-the top-level integer in ``meta/info.json``. ``views`` counts video features.
+``observation.images.head_left_rectified``. The ``fps`` in that directory is the top-level value in ``meta/info.json``.
+Conversion writes that value as 30. ``views`` counts video features.
 The clip directory is one flat folder, not ``{session}/{clip}``.
 """
 
@@ -97,7 +97,7 @@ def datasets(batch):
 
 
 def published_fps(info):
-    """Top-level dataset fps, with the fractional part removed."""
+    """Top-level dataset fps written by conversion. Maiqing clips use 30."""
     fps = info.get("fps")
     if type(fps) not in (int, float) or not math.isfinite(fps) or fps < 1:
         raise ValueError(f"Invalid top-level fps: {fps}")

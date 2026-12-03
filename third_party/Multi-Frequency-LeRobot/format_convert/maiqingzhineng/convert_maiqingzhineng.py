@@ -295,12 +295,12 @@ def validate_geometry(clip):
     return {eye: bool(np.allclose(clip[f"{eye}_ee"], clip[f"{eye}_wrist"], atol=1e-5)) for eye in EYES}
 
 
-def integer_fps(value):
-    """Drop the fractional part of a measured rate such as 30.0115."""
+def nominal_fps(value):
+    """Maiqing clips are 30 fps recordings. The top-level field is that nominal rate."""
     fps = float(value)
-    if fps != fps or fps in (float("inf"), float("-inf")) or fps < 1:
-        raise ValueError(f"Invalid fps: {value}")
-    return int(fps)
+    if not math.isfinite(fps) or abs(fps - 30) >= 1:
+        raise ValueError(f"Expected a measured rate near 30 fps, got {value}")
+    return 30
 
 
 def video_description(path, ffprobe):
@@ -385,7 +385,7 @@ def convert(clip, output, ffprobe="ffprobe"):
     ee_duplicates = validate_geometry(recording)
     info = recording["info"]
     measured_fps = float(info.get("fps"))
-    info["fps"] = integer_fps(measured_fps)
+    info["fps"] = nominal_fps(measured_fps)
     cameras = json.loads((recording["dataset"] / "cameras.json").read_text(encoding="utf-8"))
     require_provider_rectified(cameras)
     count = recording["count"]
