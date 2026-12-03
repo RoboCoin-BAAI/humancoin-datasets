@@ -6,6 +6,8 @@ import shutil
 from pathlib import Path
 import sys
 import tempfile
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 from humancoin_datasets.lerobot_headband_integrity.L1.run import discover
 from humancoin_datasets.lerobot_fast_foundation_depth.base.compute import episode_inputs
@@ -22,6 +24,8 @@ def main(argv=None):
     parser.add_argument('--precision', choices=['auto', 'bf16', 'fp8'], default='auto')
     parser.add_argument('--window-batch-size', type=int, default=1)
     parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--gpus', help='Physical GPU IDs; partition datasets across resident workers')
+    parser.add_argument('--sessions-file', type=Path)
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--keep-raw', action='store_true', help='Retain raw model predictions for debugging')
@@ -35,9 +39,36 @@ def main(argv=None):
         parser.error('ffprobe not found alongside ffmpeg or on PATH')
     if args.window_batch_size < 1:
         parser.error('window-batch-size must be positive')
-    sessions = discover(args.source)
+    sessions = discover(args.source, args.sessions_file)
     if not sessions:
         parser.error('No datasets with meta/info.json')
+    if args.gpus:
+        devices = [value.strip() for value in args.gpus.split(',')]
+        if any(not value.isdigit() for value in devices) or len(set(devices)) != len(devices):
+            parser.error('--gpus must contain unique numeric GPU IDs')
+        with tempfile.TemporaryDirectory(prefix='hand-gpu-tasks-') as work:
+            jobs = []
+            for index, device in enumerate(devices):
+                selected = sessions[index::len(devices)]
+                if not selected:
+                    continue
+                path = Path(work) / f'{device}.json'
+                path.write_text(json.dumps(list(map(str, selected))))
+                command = [sys.executable, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run',
+                           '--source', str(args.source.resolve()), '--model-root', str(args.model_root.resolve()),
+                           '--sessions-file', str(path), '--device', 'cuda:0', '--precision', args.precision,
+                           '--window-batch-size', str(args.window_batch_size), '--camera', args.camera,
+                           '--right-camera', args.right_camera, '--ffmpeg', args.ffmpeg]
+                if args.keep_raw:
+                    command.append('--keep-raw')
+                if args.dry_run:
+                    command.append('--dry-run')
+                jobs.append((command, dict(os.environ, CUDA_VISIBLE_DEVICES=device)))
+            def run(job):
+                command, env = job
+                return subprocess.run(command, env=env).returncode
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                return int(any(list(pool.map(run, jobs))))
     predictor = None
     failed = 0
     cameras = dict(left=args.camera, right=args.right_camera)
