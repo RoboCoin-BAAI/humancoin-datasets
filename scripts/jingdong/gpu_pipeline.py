@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -57,7 +58,7 @@ def commands(args, batch):
     }
 
 
-def run_batch(args, batch):
+def run_batch(args, batch, selected=None):
     directory = args.report_root / batch
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / 'state.json'
@@ -69,7 +70,7 @@ def run_batch(args, batch):
             if not args.restart:
                 raise ValueError(f'Parameters changed for {batch}; use --restart to rerun stages')
             state = {}
-        if args.restart:
+        if args.restart and (selected is None or 'download' in selected):
             state = {}
         state.update(batch=batch, signature=signature)
         stages = state.setdefault('stages', {})
@@ -77,6 +78,8 @@ def run_batch(args, batch):
             print(f'REUSE {batch}: complete', flush=True)
             return True
         for stage, command in jobs.items():
+            if selected is not None and stage not in selected:
+                continue
             if stages.get(stage, {}).get('status') == 'done':
                 print(f'REUSE {batch}: {stage}', flush=True)
                 continue
@@ -101,9 +104,48 @@ def run_batch(args, batch):
                 if stage == 'download':
                     break
                 # Later stages handle instances independently; publication verifies every instance.
-        state['status'] = 'done' if all(stages.get(k, {}).get('status') == 'done' for k in jobs) else 'failed'
+        state['status'] = ('done' if all(stages.get(k, {}).get('status') == 'done' for k in jobs)
+                           else 'failed' if any(v.get('status') == 'failed' for v in stages.values()) else 'pending')
         atomic_json(path, state)
-        return state['status'] == 'done'
+        return all(stages.get(k, {}).get('status') == 'done' for k in (selected or jobs))
+
+
+def overlapped(args, batches):
+    """Bound transfers to one prefetched batch and one publishing batch."""
+    compute = ('depth', 'hand', 'gaze', 'gaze_check', 'gaze_align')
+    failed = set()
+    def execute(batch, selected):
+        try:
+            return run_batch(args, batch, selected)
+        except Exception as error:
+            print(f'FAILED {batch}: {error}', flush=True)
+            return False
+    with ThreadPoolExecutor(max_workers=1) as downloads, ThreadPoolExecutor(max_workers=1) as uploads:
+        pending = downloads.submit(execute, batches[0], ('download',))
+        publishing = None
+        for index, batch in enumerate(batches):
+            ready = pending.result()
+            pending = (downloads.submit(execute, batches[index + 1], ('download',))
+                       if index + 1 < len(batches) else None)
+            if not ready:
+                failed.add(batch)
+                break
+            if not execute(batch, compute):
+                failed.add(batch)
+            if publishing is not None:
+                old_batch, future = publishing
+                if not future.result():
+                    failed.add(old_batch)
+                    # Retain current/prefetched batches and stop before accumulating more data.
+                    print('Publication failed; stopping new batches to limit local disk usage', flush=True)
+                    break
+                publishing = None
+            publishing = (batch, uploads.submit(execute, batch, ('publish',)))
+        if publishing is not None:
+            batch, future = publishing
+            if not future.result():
+                failed.add(batch)
+    return int(bool(failed))
 
 
 def main():
@@ -140,6 +182,8 @@ def main():
     p.add_argument('--delete-local', action='store_true')
     p.add_argument('--restart', action='store_true', help='Ignore stage completion records and recompute')
     p.add_argument('--dry-run', action='store_true', help='Print commands without running or uploading')
+    p.add_argument('--overlap-transfers', action=argparse.BooleanOptionalAction, default=True,
+                   help='Prefetch next batch and publish previous batch during GPU processing')
     args = p.parse_args()
     if args.batch_id:
         if args.start_batch is not None or args.end_batch is not None:
@@ -158,6 +202,8 @@ def main():
         p.error('Invalid GPU, scale or positive integer parameters')
     for key in ['data_root', 'report_root', 'depth_model_root', 'depth_ckpt', 'hand_model_root', 'gaze_root']:
         setattr(args, key, getattr(args, key).expanduser().resolve())
+    if args.overlap_transfers and not args.dry_run:
+        return overlapped(args, batches)
     failed = 0
     for batch in batches:
         if args.dry_run:
