@@ -12,7 +12,9 @@ from humancoin_datasets.download_data.base.batch import batch_name
 HEADERS = ('原始数据路径', '最终数据路径')
 
 
-def publish(rows, batch, destination, directory, client):
+def publish(rows, batch, destination, directory, client, csv_folder='final_batch_csv'):
+    if csv_folder not in ('final_batch_csv', 'publish_batch_csv'):
+        raise ValueError('Unsupported batch CSV folder')
     batch = batch_name(batch)
     pairs = sorted(set((prefix(source), prefix(target)) for source, target in rows))
     if not pairs:
@@ -31,7 +33,7 @@ def publish(rows, batch, destination, directory, client):
         Path(temp).replace(path)
     finally:
         Path(temp).unlink(missing_ok=True)
-    uri = prefix(destination) + 'final_batch_csv/' + path.name
+    uri = prefix(destination) + csv_folder + '/' + path.name
     client.copy(str(path), uri)
     with tempfile.TemporaryDirectory() as work:
         check = Path(work) / path.name

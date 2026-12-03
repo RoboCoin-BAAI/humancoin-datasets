@@ -201,8 +201,11 @@ def build(session, level='L1'):
                  f"{main['width']}x{main['height']}" if main else 'unknown',
                  f"{main['fps']:g}fps" if main and main.get('fps') else 'unknown', f'{color_count}views']
         dataset_name = re.sub(r'[\W_]+', '_', '_'.join(parts)).strip('_')
-        unique_task_name = re.sub(r'[\W_]+', '_', '_'.join([
-            level, area or category or 'unknown', task_name or 'unknown', session.name])).strip('_')
+        task_prefix = re.sub(r'[\W_]+', '_', '_'.join([
+            level, area or category or 'unknown', task_name or 'unknown'])).strip('_').lower()
+        session_name = re.sub(r'[\W_]+', '_', session.name).strip('_').lower()
+        unique_task_name = (session_name if session_name.startswith(task_prefix + '_')
+                            else task_prefix + '_' + session_name)
     result = dict(dataset_name=dataset_name, hand_capture_type='bare_hand',
         scene=dict(type=scene_type, category=category, name=area), task_name=task_name,
         common_task=annotation.get('common_task'),

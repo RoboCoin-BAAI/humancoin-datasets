@@ -35,7 +35,8 @@ try:
     from datasets import load_dataset
     from datasets.distributed import split_dataset_by_node
 except ImportError:
-    print("Huggingface datasets not installed. Please install with `pip install datasets`.")
+    load_dataset = None
+    split_dataset_by_node = None
 
 from gazepipe.egom2p.data.masking import TransferMasking, UnifiedMasking
 from gazepipe.egom2p.data.modality_transforms import (CropSettingsTransform, IdentityTransform,
@@ -452,6 +453,8 @@ def build_huggingface_pretraining_dataloader(
         streaming=True, rename_text_to_caption=True, shuffle_buffer_load=10_000, shuffle_seed=0):
 
     # Load huggingface dataset and split samples across workers. Shuffle samples in each worker
+    if load_dataset is None:
+        raise ImportError("Hugging Face dataset loading requires the optional datasets package")
     dataset = load_dataset(data_path, split=split, streaming=streaming)
     dataset = split_dataset_by_node(dataset, rank=get_rank(), world_size=get_world_size())
     dataset = dataset.shuffle(seed=shuffle_seed, buffer_size=shuffle_buffer_load)
