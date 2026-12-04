@@ -70,7 +70,8 @@ def comparable(command):
                 result.extend((token, value))
             continue
         if token in ('--encode-threads', '--encode-frame-threads', '--hevc12-preset',
-                     '--batch-size', '--window-batch-size', '--workers-per-gpu'):
+                     '--batch-size', '--window-batch-size', '--workers-per-gpu',
+                     '--gpus', '--gpu-ids', '--workers', '--jobs', '--cpu-threads'):
             next(iterator, None)
         elif token != '--skip-existing':
             result.append(token)
@@ -93,7 +94,10 @@ def run_batch(args, batch, selected=None):
                 k in jobs and comparable(v.get('command', [])) == comparable(jobs[k])
                 for k, v in previous.items())
             if not args.restart and not download_only and not runtime_only:
-                raise ValueError(f'Parameters changed for {batch}; use --restart to rerun stages')
+                changed = [k for k, v in previous.items() if
+                           k not in jobs or comparable(v.get('command', [])) != comparable(jobs[k])]
+                raise ValueError(f'Parameters changed for {batch} in stages {changed}; '
+                                 'use --restart only if intentionally replacing existing results')
             if not download_only and not runtime_only:
                 state = {}
             else:
