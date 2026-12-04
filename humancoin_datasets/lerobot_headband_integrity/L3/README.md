@@ -1,6 +1,6 @@
 # L3 LeRobot 基础质检
 
-支持单个 session、batch 目录或整个 L3_lerobot 目录，递归发现 meta/info.json。
+支持单个 session、batch 目录或整个 L3_lerobot 目录。按 `L3-*/meta/info.json` 或 `batch_*/L3-*/meta/info.json` 的固定层级发现 session。
 写入各 session 的 annotation/quality_report.json。
 先检查四路头环图像（bright、left、right、bleft）的声明、视频和时间戳文件。
 缺少 meta/calibrations.jsonl 时，标定检查失败。

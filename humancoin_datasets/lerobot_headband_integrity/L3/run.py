@@ -1,4 +1,4 @@
-"""Check one L3 session or recursively check a batch directory."""
+"""Check an L3 session, a batch, or a root containing batches."""
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import json
@@ -8,8 +8,22 @@ import sys
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
-from humancoin_datasets.lerobot_headband_integrity.L1.run import discover
+from humancoin_datasets.lerobot_headband_integrity.L1.run import discover as discover_selected
 from humancoin_datasets.lerobot_headband_integrity.L3.compute import export_report
+
+
+def discover(source, sessions_file=None):
+    source = source.resolve()
+    if sessions_file is not None:
+        return discover_selected(source, sessions_file)
+    if (source / 'meta/info.json').is_file():
+        return [source]
+    return sorted({
+        path.parent.parent
+        for pattern in ('L3-*/meta/info.json', 'batch_*/L3-*/meta/info.json')
+        for path in source.glob(pattern)
+        if path.is_file()
+    })
 
 
 def worker(session, options):
