@@ -1,0 +1,145 @@
+"""Run the L3 download, QC, rectification and Argus review stages by batch."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date
+import fcntl
+import math
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
+
+from humancoin_datasets.download_data.L3.generate_batches import SESSION
+from humancoin_datasets.download_data.base.run import read_batch
+from humancoin_datasets.upload_data.ks3 import atomic_json
+
+
+DATA = Path('/share/project/liuyou/humancoin/data/L3')
+BATCH_NAME = re.compile(r'batch_[0-9]+')
+
+
+def run(label, program, *arguments):
+    print(f'[{label}] Start', flush=True)
+    code = subprocess.run([sys.executable, *program, *map(str, arguments)], cwd=REPO).returncode
+    print(f'[{label}] Exit {code}', flush=True)
+    return code
+
+
+def process_session(args, session):
+    label = session.name
+    stages = [
+        ('qc', ('-m', 'humancoin_datasets.lerobot_headband_integrity.L3.run'),
+         ('--ffprobe', args.ffprobe)),
+        ('rectify', ('-m', 'humancoin_datasets.lerobot_stereo_rectification.L3.run'),
+         ('--ffmpeg', args.ffmpeg)),
+        ('review', ('third_party/argus/review/L3/run.py',),
+         ('--jobs', '1', '--no-board', '--model', args.model,
+          '--structured-model', args.structured_model or args.model, '--sample-fps', args.sample_fps)),
+    ]
+    for stage, program, options in stages:
+        code = run(f'{label}/{stage}', program, '--source', session, '--workers', 1, *options)
+        if code:
+            return dict(status='failed', stage=stage, returncode=code)
+    return dict(status='passed')
+
+
+def process_batch(args, csv_path):
+    uris = read_batch(csv_path)
+    for uri in uris:
+        if SESSION.fullmatch(uri) is None:
+            raise ValueError(f'Unexpected EGOL3 session in {csv_path}: {uri}')
+    batch = args.raw_dir / csv_path.stem
+    names = [uri.rstrip('/').rsplit('/', 1)[-1] for uri in uris]
+    if batch.is_symlink() or any((batch / name).is_symlink() for name in names):
+        raise ValueError(f'Symlink in batch output paths: {batch}')
+    state_path = args.state_dir / csv_path.name.replace('.csv', '.json')
+    state = dict(batch=batch.name, raw_dir=str(args.raw_dir), complete=False, sessions={})
+    atomic_json(state_path, state)
+    if run(f'{batch.name}/download', ('-m', 'humancoin_datasets.download_data.L3.run'),
+           '--batch-csv', csv_path, '--output-dir', batch, '--ks3-tool', args.ks3_tool,
+           '--ks3-config', args.ks3_config, '--jobs', args.download_jobs):
+        print(f'[{batch.name}] Download failed; batch stopped', flush=True)
+        return False
+
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        futures = {pool.submit(process_session, args, batch / name): name for name in names}
+        for future in as_completed(futures):
+            state['sessions'][futures[future]] = future.result()
+            atomic_json(state_path, state)
+    state['complete'] = True
+    atomic_json(state_path, state)
+    failed = sum(result['status'] == 'failed' for result in state['sessions'].values())
+    print(f'[{batch.name}] {len(names)-failed} passed, {failed} failed', flush=True)
+    return failed == 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--csv-dir', type=Path, default=DATA / 'batch_csv')
+    parser.add_argument('--raw-dir', type=Path, default=DATA / 'raw')
+    parser.add_argument('--state-dir', type=Path)
+    parser.add_argument('--batch', action='append', help='Existing batch name, repeatable')
+    parser.add_argument('--start-date', type=date.fromisoformat)
+    parser.add_argument('--end-date', type=date.fromisoformat)
+    parser.add_argument('--upload-dir', default='ks3://baai-eai-pwm/L3/batch_csv/')
+    parser.add_argument('--batch-size', type=int, default=100)
+    parser.add_argument('--workers', type=int, default=1)
+    parser.add_argument('--download-jobs', type=int, default=64)
+    parser.add_argument('--ks3-tool', default='/opt/ks3/ks3util-2.18')
+    parser.add_argument('--ks3-config', default='/opt/ks3/ks3util-config-team')
+    parser.add_argument('--ffprobe', default='/opt/ego/bin/ffprobe')
+    parser.add_argument('--ffmpeg', default='/opt/ego/bin/ffmpeg')
+    parser.add_argument('--model', default='qwen3.7-plus')
+    parser.add_argument('--structured-model')
+    parser.add_argument('--sample-fps', type=float, default=2)
+    args = parser.parse_args(argv)
+    dates = args.start_date is not None and args.end_date is not None
+    if args.batch:
+        if args.start_date or args.end_date or any(not BATCH_NAME.fullmatch(name) for name in args.batch):
+            parser.error('--batch selects existing batch_NNNNNNN files and cannot be combined with dates')
+    elif not dates:
+        parser.error('Provide --start-date and --end-date, or select existing CSVs with --batch')
+    if min(args.workers, args.download_jobs, args.batch_size) < 1:
+        parser.error('Worker, download job and batch counts must be positive')
+    if not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
+        parser.error('--sample-fps must be finite and positive')
+    for tool in (args.ks3_tool, args.ffmpeg, args.ffprobe):
+        if shutil.which(tool) is None:
+            parser.error(f'Executable not found: {tool}')
+
+    args.raw_dir = args.raw_dir.resolve()
+    args.csv_dir = args.csv_dir.resolve()
+    args.state_dir = (args.state_dir or args.raw_dir.parent / 'batch_pipeline_state').resolve()
+    args.state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with (args.state_dir / '.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if dates:
+                before = set(args.csv_dir.glob('batch_*.csv'))
+                if run('generate', ('-m', 'humancoin_datasets.download_data.L3.generate_batches'),
+                       '--start-date', args.start_date, '--end-date', args.end_date,
+                       '--output-dir', args.csv_dir, '--upload-dir', args.upload_dir,
+                       '--batch-size', args.batch_size, '--ks3-tool', args.ks3_tool,
+                       '--ks3-config', args.ks3_config):
+                    return 1
+                batches = sorted(set(args.csv_dir.glob('batch_*.csv')) - before)
+            else:
+                batches = [args.csv_dir / f'{name}.csv' for name in dict.fromkeys(args.batch)]
+            if not batches:
+                raise ValueError('No batch CSVs selected')
+            failed = 0
+            for csv_path in batches:
+                failed += not process_batch(args, csv_path)
+            return int(bool(failed))
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f'{exc}\n')
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
