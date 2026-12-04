@@ -108,6 +108,7 @@ def main(argv=None):
             if args.apply:
                 atomic_json(session / 'meta/readme.json', build(session, 'L1'))
                 result['upload'] = client.upload_directory(session, row['final_path'],
+                    recursive_copy=True, update_rule=5,
                     exclude=('.ks3_download.json', 'annotation/argus', 'meta/.hand_points.lock'))
                 result['status'] = 'done'
                 published.append((row['original_path'], row['final_path']))

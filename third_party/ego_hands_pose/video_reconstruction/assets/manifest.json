@@ -24,7 +24,7 @@
     "assets/geometry/MANO_RIGHT.npz": "7f8e41933f35e49b823369cd8ba27f11daac4014b3ef9314ae85d98495af628d",
     "assets/network.json": "61d9227e27bd2c47966f7f1de4e90570c40e84b1f7fc1418bb7a733d32b786cc",
     "config.json": "7af9cba1ce14f07288606eddc442e23d12e3b787da38e0c83dc877d890ce207c",
-    "infer.py": "cb0a58b652e6d05c2d07c234e0b4f393d6a574e5646bf10bc43221f8f63b7b0e",
+    "infer.py": "96c8c98ad0861eca34aac11c1f39b788290301e6e46d486c89a87b8b4d8edd38",
     "licenses/attention.txt": "576f58d4fe12f66b51b43fcc0600aa19689f42f3e98573e97c45cb5b04851b15",
     "licenses/transformer.txt": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
     "pyproject.toml": "68d5d09d857aef981ff98bd4849398bb521950b09f6a31743a0c0f573c23a8cf",
