@@ -1,0 +1,63 @@
+# 智域基石 MCAP 转换
+
+在 `humancoin-datasets` 仓库根目录执行。默认从供应商标注生成结构化结果，转换无需 API 凭据。
+
+```bash
+/opt/ego/bin/python third_party/Multi-Frequency-LeRobot/format_convert/zhiyujishi/convert_zhiyujishi.py \
+  --source "$HOME/data/zhiyujishi/batch_0000001" \
+  --output-dir "$HOME/data/zhiyujishi_humancoin/batch_0000001" \
+  --ffmpeg /opt/ego/bin/ffmpeg
+```
+
+批次目录下每条录制包含 `data.mcap` 和 `annotation.json`，输出为 `--output-dir` 下的同名 MF LeRobot v3.1 数据集。`--source` 也可直接指向一条录制或其 `data.mcap`，此时 `--output-dir` 为该条数据集的最终路径。已有数据集会拒绝覆盖。批次中某条失败后继续处理其他录制，最终返回非零状态。
+
+`--ffmpeg` 指定支持 `libx264` 的编码器，默认从 `PATH` 查找 `ffmpeg`。Python 依赖见 `requirements.txt`。`--task` 可覆盖任务名，`--fps` 默认为 30，仅指定 MP4 播放帧率。采集时间相对于左目首帧写入 Parquet。
+
+从 MCAP 的 `calibration.json` 取 `cam0 → cam1` 外参，并与左右 `CameraInfo` 核对鱼眼内参。左右目在同一次重映射中完成去畸变和立体矫正，随后裁切到两路共用的有效区域。视频目录、时间索引 Parquet 和 `meta/info.json` 统一使用 `observation.images.head_left_rectified` 和 `observation.images.head_right_rectified`，以左目为主流。
+
+`calibrations/rectify_params.yaml` 保存 `R1/R2/P1/P2/Q`、裁切区域和输出分辨率。`calibrations/dataset_manifest.json` 保存左右目校正内参 `fx/fy/cx/cy`、以米为单位的基线、源外参方向、视频路径及字段名。`calibrations/source_camera_calibration.json` 保存 MCAP 原始标定附件。
+
+双手 3D 点在校正前通过源左图的 2D 点验证坐标约定。`observation.hand_left_points` 和 `observation.hand_right_points` 均使用矫正左目坐标，2D 点可用 `P1` 得到。保留 IMU 和源 SLAM 位姿的原始采样时间与坐标系。
+
+与京东的文件布局一致，供应商标注整理后写入 `annotation/raw_episode_000000_structured.json`。文件保留有效片段的动作描述、物品名、手别和原始动作词，并记录源 `annotation.json` 的路径和 SHA256。完整原文件保存在源录制目录。有效时间区间与视频时间范围取交集。任务描述来自源标注或 `--task`，缺失时留空，同时写入 `meta/tasks.jsonl` 和 `meta/episodes.jsonl`。
+
+如另行运行 Argus 视频标注，可将结果写入 `annotation/episode_000000_structured.json`。
+
+需要英文版时，可显式添加 `--translation-model qwen3.7-plus` 并设置 `XMSXB_API_KEY`（可选 `XMSXB_BASE_URL`），或 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。Qwen API 接收待译文本，并可根据有效片段补齐缺失的任务描述。
+
+当前转换器要求固定的 equidistant 双目标定、左右帧采集时间逐帧一致，以及可对应源采集顺序的 H.264 码流。验证失败时退出，保留临时产物供排查。
+
+## KS3 分组预览
+
+`--batch-dir` 可指定单条转换结果或整批目录。分组名格式为 `l1_{area}_{common_task_name}_{宽}x{高}_{fps}fps_{views}views`，组内子目录使用原录制 ID。分组优先读取 Argus 正式标注，否则读取结构化供应商标注。`--dry-run` 只在本地打印目标路径。
+
+```bash
+.venv-depth/bin/python -m humancoin_datasets.upload_data.zhiyujishi.run \
+  --batch-dir "$HOME/Documents/智域基石/转换标注_原始" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/zhiyujishi/zhiyujishi_humancoin/ \
+  --dry-run
+```
+
+## 批次流水线
+
+从仓库根目录预览本地清单。默认读取 `~/data/zhiyujishi/batches/batch_0000001.csv`，也可显式传入 `--batch-csv`，或使用 `--start-batch` 和 `--end-batch` 处理包含首尾的连续批次。
+
+```bash
+.venv/bin/python scripts/zhiyujishi/pipeline.py --batch-id 1 --keep-local --dry-run
+```
+
+正式运行环境需要智域基石转换依赖、HumanCOIN 加载器、Argus 依赖、FFmpeg 和 KS3 客户端。将 `ZHIYUJISHI_KS3_DESTINATION` 设置为确认后的发布前缀，并沿用终端里的 Argus API 环境变量。
+
+```bash
+ZHIYUJISHI_PYTHON=/opt/ego/bin/python \
+  bash scripts/zhiyujishi/run_background.sh \
+    --start-batch 2 --end-batch 184 \
+    --workers 6 --jobs 16 \
+    --ffmpeg /opt/ego/bin/ffmpeg --delete-local
+```
+
+每条录制依次下载、转换、抽样读回、对校正左目执行 Argus 标注、分类上传。成功条目先写入 `final_batch_csv`，续跑时将新成功的条目补入同一份清单。阶段日志和上传回执在 `~/data/zhiyujishi_pipeline/`，后台脚本打印 PID 和 `~/logs/zhiyujishi/` 中的日志路径。
+
+批次按顺序处理。`--workers` 控制单批同时处理的录制数，默认 1。`--jobs` 控制每条录制下载时的 KS3 并发数。`--end-batch` 按实际清单范围填写。
+
+默认保留本地数据。指定 `--delete-local` 后，成功条目仅在最终 CSV 回读及远端文件大小验证通过后清理。先前 Argus 请求缺少最终结果时，查看对应日志后可用 `--retry-annotation` 显式重试。Argus 使用 `--cap 0`，即脚本费用上限关闭，提供方仍按调用计费。

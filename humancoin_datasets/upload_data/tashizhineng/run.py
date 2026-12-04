@@ -2,11 +2,10 @@
 
 import argparse
 import json
-import math
 from pathlib import Path
-import re
 import sys
 
+from humancoin_datasets.upload_data.base.publication import is_group_label, publication_group as format_publication_group
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
 from humancoin_datasets.upload_data.readme_upload._common import repo_id_for
 from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
@@ -41,21 +40,9 @@ def publication_group(sample, info, area, common_task_name):
         area = scene.get("area") or area
         common_task_name = labels.get("common_task_name") or common_task_name
     for flag, value in (("--area", area), ("--common-task-name", common_task_name)):
-        if not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", value):
+        if not is_group_label(value):
             raise ValueError(f"{sample.name}: provide a lowercase snake_case label in the annotation or {flag}")
-
-    features = info["features"]
-    camera = features[left_camera]
-    shape = camera.get("shape")
-    fps = camera.get("fps", info.get("fps"))
-    if (not isinstance(shape, list) or len(shape) != 3
-            or any(type(value) is not int or value <= 0 for value in shape[:2])
-            or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
-        raise ValueError(f"Invalid rectified left video resolution or FPS: {sample}")
-    height, width = shape[:2]
-    views = sum(isinstance(spec, dict) and spec.get("dtype") == "video" and "depth" not in key.lower()
-                for key, spec in features.items())
-    return f"l1_{area}_{common_task_name}_{width}x{height}_{fps:g}fps_{views}views"
+    return format_publication_group(sample, info, left_camera, area, common_task_name)
 
 
 def plan(batch, destination, area=None, common_task_name=None):
