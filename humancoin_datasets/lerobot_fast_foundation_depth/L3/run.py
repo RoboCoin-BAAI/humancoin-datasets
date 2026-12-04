@@ -47,7 +47,12 @@ def main(argv=None):
     p.add_argument("--sessions-file", type=Path, help="JSON list of selected session paths")
     p.add_argument("--valid-iters", type=int, default=None, help="Inference iterations; overrides YAML")
     p.add_argument("--scale", type=float, default=None, help="Inference image scale in (0, 1]; overrides YAML")
+    p.add_argument("--output-scale", type=float, default=1.0, help="Saved depth size relative to source video")
     args = p.parse_args(argv)
+    if not math.isfinite(args.output_scale) or not 0 < args.output_scale <= 1:
+        p.error("output-scale must be in (0, 1]")
+    if args.engine == "legacy" and args.output_scale != 1:
+        p.error("Reduced output size requires throughput engine")
     if args.scale is not None and (not math.isfinite(args.scale) or not 0 < args.scale <= 1):
         p.error("scale must be finite and in (0, 1]")
     if args.valid_iters is not None and args.valid_iters < 1:
@@ -104,7 +109,7 @@ def main(argv=None):
             ckpt=str(args.ckpt.resolve()) if args.ckpt else None, num_frames=args.num_frames, start=args.start,
             prefetch=args.prefetch, write_queue=args.write_queue, cpu_threads=args.cpu_threads,
             depth_format=args.depth_format, ffmpeg=args.ffmpeg, hevc12_preset=args.hevc12_preset,
-            encode_threads=args.encode_threads, encode_frame_threads=args.encode_frame_threads, save_vis=args.save_vis,
+            output_scale=args.output_scale, encode_threads=args.encode_threads, encode_frame_threads=args.encode_frame_threads, save_vis=args.save_vis,
             valid_iters=args.valid_iters, scale=args.scale, preview_every_n_frames=args.preview_every_n_frames,
             vis_min_depth=args.vis_min_depth, vis_max_depth=args.vis_max_depth, vis_mode=args.vis_mode,
             right_frame_offset=args.right_frame_offset)

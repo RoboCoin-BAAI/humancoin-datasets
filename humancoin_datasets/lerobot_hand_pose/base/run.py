@@ -25,6 +25,8 @@ def main(argv=None):
     parser.add_argument('--window-batch-size', type=int, default=1)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--gpus', help='Physical GPU IDs; partition datasets across resident workers')
+    parser.add_argument('--workers-per-gpu', type=int, default=1,
+                        help='Resident hand model processes per GPU; requires --gpus for values above 1')
     parser.add_argument('--sessions-file', type=Path)
     parser.add_argument('--ffmpeg', default='ffmpeg')
     parser.add_argument('--dry-run', action='store_true')
@@ -39,6 +41,8 @@ def main(argv=None):
         parser.error('ffprobe not found alongside ffmpeg or on PATH')
     if args.window_batch_size < 1:
         parser.error('window-batch-size must be positive')
+    if args.workers_per_gpu < 1 or (args.workers_per_gpu > 1 and not args.gpus):
+        parser.error('workers-per-gpu must be positive; use --gpus for multiple workers')
     sessions = discover(args.source, args.sessions_file)
     if not sessions:
         parser.error('No datasets with meta/info.json')
@@ -48,11 +52,12 @@ def main(argv=None):
             parser.error('--gpus must contain unique numeric GPU IDs')
         with tempfile.TemporaryDirectory(prefix='hand-gpu-tasks-') as work:
             jobs = []
-            for index, device in enumerate(devices):
-                selected = sessions[index::len(devices)]
+            slots = [device for device in devices for _ in range(args.workers_per_gpu)]
+            for index, device in enumerate(slots):
+                selected = sessions[index::len(slots)]
                 if not selected:
                     continue
-                path = Path(work) / f'{device}.json'
+                path = Path(work) / f'{device}_{index}.json'
                 path.write_text(json.dumps(list(map(str, selected))))
                 command = [sys.executable, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run',
                            '--source', str(args.source.resolve()), '--model-root', str(args.model_root.resolve()),

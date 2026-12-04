@@ -86,7 +86,7 @@ class KS3:
             raise RuntimeError(f"Downloaded size mismatch: expected={item['size']}, actual={actual}: " + item["source_uri"])
         partial.replace(target)
 
-    def upload_directory(self, local, destination, *, recursive_copy=False, exclude=()):
+    def upload_directory(self, local, destination, *, recursive_copy=False, exclude=(), update_rule=3):
         local, destination = Path(local).resolve(), prefix(destination)
         files = {}
         for path in sorted(local.rglob("*")):
@@ -100,11 +100,17 @@ class KS3:
                 files[path.relative_to(local).as_posix()] = path.stat().st_size
         if not files or "meta/info.json" not in files:
             raise ValueError("No converted dataset to upload")
-        if recursive_copy and not exclude:
-            # Same cp/update/jobs convention as download_data.base. The trailing
-            # slash copies the session contents into the exact destination prefix.
-            self._run(['-r', '-u', '--read-timeout', '6', '--jobs=64',
-                       'cp', str(local) + '/', destination])
+        if recursive_copy:
+            # Compare content: downloaded files can have newer local mtimes even
+            # when unchanged. Size alone can miss edits to metadata/parquet files.
+            arguments = ['-r', '-u', f'--update-rule={update_rule}', '--read-timeout', '6', '--jobs=64']
+            if exclude:
+                arguments.append('--path-matching')
+                for item in exclude:
+                    excluded = (local / item.rstrip('/')).as_posix()
+                    arguments.extend(['--exclude', excluded, '--exclude', excluded + '/*'])
+            # A trailing slash copies contents without adding a session level.
+            self._run([*arguments, 'cp', str(local) + '/', destination])
         else:
             # Other workflows retain their existing per-object transfer policy.
             for name in files:
