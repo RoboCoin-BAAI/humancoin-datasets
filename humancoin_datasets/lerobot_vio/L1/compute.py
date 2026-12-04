@@ -289,8 +289,17 @@ def run_episode(plan, *, openvins_root, start_s=0., duration_s=None,
         metadata.update(published_to_lerobot=True, zupt_enabled=bool(zupt))
         provenance = staging / plan['episode'].relative_to(plan['session']) / (
             'left_camera_pose_provenance.json' if plan.get('publish_left_camera_pose') else 'relative_head_pose_provenance.json')
-        provenance.write_text(json.dumps(dict(**metadata, report=str((output / 'report.json').relative_to(plan['session'])),
-                                              zupt_settings=report['zupt_settings']), indent=2, allow_nan=False), encoding='utf-8')
+        provenance_data = dict(**metadata, report=str((output / 'report.json').relative_to(plan['session'])),
+                               zupt_settings=report['zupt_settings'])
+        if plan.get('publish_left_camera_pose'):
+            provenance.write_text(json.dumps(provenance_data, indent=2, allow_nan=False), encoding='utf-8')
+        else:
+            info_path = staging / 'meta/info.json'
+            info = json.loads(info_path.read_text(encoding='utf-8'))
+            feature = info['features']['observation.relative_head_pose']
+            key = plan['episode'].relative_to(plan['session']).as_posix()
+            feature.setdefault('provenance_by_episode', {})[key] = provenance_data
+            info_path.write_text(json.dumps(info, indent=2, allow_nan=False), encoding='utf-8')
     relative_output = output.relative_to(plan['session'])
     staged_output = staging / relative_output
     staged_output.mkdir(parents=True)

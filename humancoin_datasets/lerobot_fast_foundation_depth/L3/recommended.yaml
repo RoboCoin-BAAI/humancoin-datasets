@@ -1,7 +1,7 @@
 stage: lerobot_fast_foundation_depth
 paths:
-  fast_foundation_root: /share/project/liuyou/humancoin/code/Fast-FoundationStereo
-  ckpt: /share/project/liuyou/humancoin/code/Fast-FoundationStereo/weights/23-36-37/model_best_bp2_serialize.pth
+  fast_foundation_root: ../../../third_party/Fast-FoundationStereo
+  ckpt: ../../../third_party/Fast-FoundationStereo/weights/23-36-37/model_best_bp2_serialize.pth
 parameters:
   start: 0
   num_frames: auto

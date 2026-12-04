@@ -1,6 +1,7 @@
 """Keep the original model/numerics; overlap CPU decode and output with CUDA."""
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 import shutil
 import time
@@ -38,13 +39,13 @@ class DepthEngine:
             path = Path(override or paths[key]).expanduser()
             paths[key] = str(path.resolve() if override or path.is_absolute() else (config_path.parent / path).resolve())
         settings.setdefault("parameters", {}).update(start=options["start"], num_frames=options["num_frames"], overwrite=True)
-        for key in ("save_vis", "preview_every_n_frames", "valid_iters"):
+        for key in ("save_vis", "preview_every_n_frames", "valid_iters", "scale"):
             if options.get(key) is not None:
                 settings["parameters"][key] = options[key]
         self.config = config_from_yaml(settings, manifest=Path(), output_dir=Path())
         c = self.config
-        if c.scale != .5 or c.valid_iters < 1:
-            raise ValueError("High-throughput mode requires scale=0.5 and valid_iters >= 1")
+        if not math.isfinite(c.scale) or not 0 < c.scale <= 1 or c.valid_iters < 1:
+            raise ValueError("Require finite scale in (0, 1] and valid_iters >= 1")
         video_mode = options.get("depth_format") == "hevc12"
         if video_mode and not 0 < c.max_depth_m <= 4.095:
             raise ValueError("HEVC12 millimeter depth requires max_depth_m <= 4.095")
@@ -175,7 +176,7 @@ class DepthEngine:
 
         def save(index, rgb, disparity):
             tick = time.perf_counter()
-            depth = backend.disparity_to_depth_original_size(disparity, original_hw=rgb.shape[:2],
+            depth = backend.disparity_to_depth_original_size(disparity, original_hw=tuple(max(1, int(round(size * self.options.get("output_scale", 1.0)))) for size in rgb.shape[:2]),
                 fx=inputs["manifest"]["intrinsics"]["left"]["fx"],
                 baseline_m=inputs["manifest"]["extrinsics"]["baseline_m"], scale=c.scale,
                 min_disp=c.min_disp, max_depth_m=c.max_depth_m)
@@ -184,7 +185,8 @@ class DepthEngine:
                 if depth_video[0] is None:
                     depth_video[0] = HEVC12Writer(work / "depth_hevc12.mp4", size=(depth.shape[1], depth.shape[0]),
                         fps=state["fps"], max_depth_m=c.max_depth_m, ffmpeg=self.options.get("ffmpeg", "ffmpeg"),
-                        preset=self.options.get("hevc12_preset", "slow"), threads=self.options.get("encode_threads", 4))
+                        preset=self.options.get("hevc12_preset", "medium"), threads=self.options.get("encode_threads", 4),
+                        frame_threads=self.options.get("encode_frame_threads", 1))
                 depth_video[0].write(depth)
             if not video_mode and c.save_npy:
                 np.save(depth_path_for_frame(work, index), depth)
@@ -192,7 +194,8 @@ class DepthEngine:
                 raise RuntimeError(f"Cannot save depth frame {index}")
             if c.save_vis and backend.should_write_preview_frame(index, start_frame=state["start"], every_n_frames=c.preview_every_n_frames):
                 from .visualization import make_preview
-                panel = make_preview(rgb, depth, near=self.options.get("vis_min_depth", .2),
+                preview_depth = cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_NEAREST) if depth.shape != rgb.shape[:2] else depth
+                panel = make_preview(rgb, preview_depth, near=self.options.get("vis_min_depth", .2),
                     far=self.options.get("vis_max_depth", 1.), mode=self.options.get("vis_mode", "linear"))
                 if preview[0] is None:
                     (work / "vis").mkdir(exist_ok=True)
@@ -239,15 +242,16 @@ class DepthEngine:
             source_manifest=str(inputs["source_manifest"]), camera_feature=inputs["timestamps"].stem,
             processed_frames=processed, start=state["start"], requested_start=c.start,
             right_frame_offset=offset, right_index_lookup="right_index = left_index + right_frame_offset",
-            scale=c.scale, valid_iters=c.valid_iters, batch_size=batch_size,
+            scale=c.scale, output_scale=self.options.get("output_scale", 1.0), valid_iters=c.valid_iters, batch_size=batch_size,
             elapsed_s=elapsed, fps=len(processed) / elapsed, timings=stats, synchronization_checked=False,
             timestamp_lookup="source_timestamps.parquet row indexed by original frame number")
         report["depth_storage"] = (dict(file="depth_hevc12.mp4", mask_file="valid_mask_ffv1.mkv", container="mp4", crf=0,
-            preset=self.options.get("hevc12_preset", "slow"), codec="hevc", pixel_format="gray12le",
+            preset=self.options.get("hevc12_preset", "medium"), codec="hevc", pixel_format="gray12le",
             lossless=False, requires_valid_mask=True, unit="millimeter", invalid_value=0, max_depth_m=c.max_depth_m,
             width=depth_video[0].size[0], height=depth_video[0].size[1], frames=depth_video[0].count,
             fps=state["fps"], video_index_to_source_index=f"source_index = video_index + {state['start']}")
             if video_mode else dict(format="per_frame_files"))
+        report["encoding_threads"] = dict(pool=self.options.get("encode_threads", 4), frames=self.options.get("encode_frame_threads", 1))
         report["checkpoint_compatibility"] = getattr(self, "compatibility", {})
         report["preview"] = dict(enabled=c.save_vis, every_n_frames=c.preview_every_n_frames,
             min_depth_m=self.options.get("vis_min_depth", .2), max_depth_m=self.options.get("vis_max_depth", 1.),

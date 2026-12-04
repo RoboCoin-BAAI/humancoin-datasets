@@ -66,7 +66,7 @@ def plan_session(session, camera_names=None):
 
 
 def run_session(session, *, config, model_root=None, ckpt=None,
-                num_frames="auto", start=0, save_vis=None, preview_every_n_frames=None, camera_names=None, valid_iters=None):
+                num_frames="auto", start=0, save_vis=None, preview_every_n_frames=None, camera_names=None, valid_iters=None, scale=None):
     import yaml
     from humancoin_datasets.fast_foundation_depth.cli import config_from_yaml
     from humancoin_datasets.fast_foundation_depth.compute import run_fast_foundation_depth
@@ -88,7 +88,7 @@ def run_session(session, *, config, model_root=None, ckpt=None,
     if not checkpoint.is_file() or not checkpoint.with_name("cfg.yaml").is_file():
         raise ValueError("Model checkpoint and its adjacent cfg.yaml must exist")
     settings.setdefault("parameters", {}).update(num_frames=num_frames, start=start, overwrite=True)
-    for key, value in (("valid_iters", valid_iters), ("save_vis", save_vis), ("preview_every_n_frames", preview_every_n_frames)):
+    for key, value in (("scale", scale), ("valid_iters", valid_iters), ("save_vis", save_vis), ("preview_every_n_frames", preview_every_n_frames)):
         if value is not None:
             settings["parameters"][key] = value
     # Sequential reader in the existing backend must process every requested
