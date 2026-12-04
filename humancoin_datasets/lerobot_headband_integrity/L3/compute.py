@@ -154,9 +154,8 @@ def check_stereo_alignment(ctx, episode):
                  frame_index=9, policy=dict(POLICY, version=3, max_p95_px=None))
 
 
-def build_report(session, calibration_donors=(), **options):
+def build_report(session, **options):
     checks = []
-    repair = None
     try:
         ctx = Context(Path(session), **options)
         features = ctx.info['features']
@@ -168,21 +167,13 @@ def build_report(session, calibration_donors=(), **options):
         for episode in ctx.episodes:
             checks.append(result(f'{episode.parent.name}/{episode.name}/{imu_feature}/present',
                                  (episode / f'{imu_feature}.parquet').is_file()))
-        headband_present = True
         for episode in ctx.episodes:
             for camera in HEADBAND_CAMERAS:
                 feature = f'observation.images.{camera}'
                 present = (features.get(feature, {}).get('dtype') == 'video'
                            and ctx.video(episode, camera).is_file()
                            and (episode / f'{feature}.parquet').is_file())
-                headband_present &= present
                 checks.append(result(f'headband/{episode.name}/{camera}/present', present))
-        if headband_present:
-            from .calibration_repair import repair_missing
-            try:
-                repair = repair_missing(ctx, calibration_donors)
-            except Exception as exc:
-                repair = dict(status='error', detail=f'{type(exc).__name__}: {exc}')
         for item in guarded('readable', lambda: check_calibration(ctx)):
             item['name'] = 'calibration/' + item['name']
             checks.append(item)
@@ -224,7 +215,7 @@ def build_report(session, calibration_donors=(), **options):
     return dict(schema_version='1.0', stage='lerobot_headband_integrity_l3',
                 source_session=str(Path(session).resolve()), created_at=datetime.now(timezone.utc).isoformat(),
                 passed=not failed, gate=dict(passed=not failed, failed_checks=failed, warnings=warnings),
-                calibration_repair=repair, checks=checks)
+                checks=checks)
 
 
 def export_report(session, **options):
