@@ -54,5 +54,6 @@ def process_session(session, options):
             if not timestamps.is_file():
                 raise ValueError(f'Missing timestamp feature: {timestamps}')
         results.append(rectify_episode(ctx, episode, camera_names=CAMERAS,
-                       geometry=geometry, calibration_source=provenance, encoder_threads=8, **options))
+                       geometry=geometry, calibration_source=provenance,
+                       encoder_threads=8, parallel_cameras=True, **options))
     return results

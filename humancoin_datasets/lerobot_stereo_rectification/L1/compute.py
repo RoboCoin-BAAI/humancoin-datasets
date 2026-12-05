@@ -187,7 +187,8 @@ def publish_files(staging, root, staging_base=None):
 def rectify_episode(ctx, episode, *, balance=0., ffmpeg="ffmpeg",
                     center_crop_calibration=True, dry_run=False, skip_existing=True,
                     camera_names=None, geometry=None, calibration_source=None, work_root=None,
-                    write_frame_mapping=True, full_decode_validation=True, encoder_threads=2):
+                    write_frame_mapping=True, full_decode_validation=True, encoder_threads=2,
+                    parallel_cameras=False):
     import cv2
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -269,8 +270,7 @@ def rectify_episode(ctx, episode, *, balance=0., ffmpeg="ffmpeg",
                 return dict(**plan, frame_counts=counts, skipped_existing=True)
         staging = staging_base / f".rectification.partial-{uuid4().hex}"
         staging.mkdir(parents=True)
-        counts = {}
-        for side, cap, crop, maps_side in zip(("left", "right"), captures, crops, maps):
+        def encode_camera(side, cap, crop, maps_side):
             encoder = Encoder(staging / video_relative[side], size, ctx.fps(camera_names[side]), ffmpeg,
                               threads=encoder_threads,
                               **({"log_path": staging_base / "logs" / f"{prefix}{episode.name}_{side}.ffmpeg.log"} if work_root is not None else {}))
@@ -290,7 +290,6 @@ def rectify_episode(ctx, episode, *, balance=0., ffmpeg="ffmpeg",
             encoders.remove(encoder)
             if count == 0:
                 raise ValueError(f"{side}: no frames could be read")
-            counts[side] = count
             # Preserve acquisition timestamps verbatim when available; they do
             # not control geometry processing or gate frame output.
             timestamps = episode / f"observation.images.{camera_names[side]}.parquet"
@@ -299,6 +298,17 @@ def rectify_episode(ctx, episode, *, balance=0., ffmpeg="ffmpeg",
             destination = staging / timestamp_relative[side]
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(timestamps, destination)
+            return side, count
+
+        camera_jobs = list(zip(("left", "right"), captures, crops, maps))
+        if parallel_cameras:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(encode_camera, *job) for job in camera_jobs]
+                counts = dict(future.result() for future in futures)
+        else:
+            counts = dict(encode_camera(*job) for job in camera_jobs)
         (staging / cal_relative).mkdir(parents=True, exist_ok=True)
         length = max(counts.values())
         if write_frame_mapping:
