@@ -33,14 +33,17 @@ def run(label, program, *arguments):
 
 def process_session(args, session):
     label = session.name
+    review_options = ('--jobs', '1', '--no-board', '--model', args.model,
+                      '--structured-model', args.structured_model or args.model,
+                      '--sample-fps', args.sample_fps)
+    if args.review_cap is not None:
+        review_options += ('--cap', args.review_cap)
     stages = [
         ('qc', ('-m', 'humancoin_datasets.lerobot_headband_integrity.L3.run'),
          ('--ffprobe', args.ffprobe)),
         ('rectify', ('-m', 'humancoin_datasets.lerobot_stereo_rectification.L3.run'),
          ('--ffmpeg', args.ffmpeg)),
-        ('review', ('third_party/argus/review/L3/run.py',),
-         ('--jobs', '1', '--no-board', '--model', args.model,
-          '--structured-model', args.structured_model or args.model, '--sample-fps', args.sample_fps)),
+        ('review', ('third_party/argus/review/L3/run.py',), review_options),
     ]
     for stage, program, options in stages:
         code = run(f'{label}/{stage}', program, '--source', session, '--workers', 1, *options)
@@ -99,6 +102,7 @@ def main(argv=None):
     parser.add_argument('--ffmpeg', default='/opt/ego/bin/ffmpeg')
     parser.add_argument('--model', default='qwen3.7-plus')
     parser.add_argument('--structured-model')
+    parser.add_argument('--review-cap', type=float, help='Argus spending limit in USD; 0 disables the limit')
     parser.add_argument('--sample-fps', type=float, default=2)
     args = parser.parse_args(argv)
     if args.start_batch is not None or args.end_batch is not None:
@@ -119,6 +123,10 @@ def main(argv=None):
         parser.error('Worker, download job and batch counts must be positive')
     if not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
         parser.error('--sample-fps must be finite and positive')
+    if args.review_cap is not None and (not math.isfinite(args.review_cap) or args.review_cap < 0):
+        parser.error('--review-cap must be finite and nonnegative')
+    if args.model.startswith(('qwen', 'dashscope/')) and args.review_cap != 0:
+        parser.error('Argus requires explicit --review-cap 0 for Qwen models with unknown pricing')
     for tool in (args.ks3_tool, args.ffmpeg, args.ffprobe):
         if shutil.which(tool) is None:
             parser.error(f'Executable not found: {tool}')
