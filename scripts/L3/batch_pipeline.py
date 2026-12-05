@@ -1,7 +1,8 @@
 """Run the L3 download, QC, rectification and Argus review stages by batch."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
 from datetime import date
 import fcntl
 import math
@@ -31,28 +32,22 @@ def run(label, program, *arguments):
     return code
 
 
-def process_session(args, session):
-    label = session.name
+def stage_commands(args):
     review_options = ('--jobs', '1', '--no-board', '--model', args.model,
                       '--structured-model', args.structured_model or args.model,
                       '--sample-fps', args.sample_fps)
     if args.review_cap is not None:
         review_options += ('--cap', args.review_cap)
-    stages = [
-        ('qc', ('-m', 'humancoin_datasets.lerobot_headband_integrity.L3.run'),
-         ('--ffprobe', args.ffprobe)),
-        ('rectify', ('-m', 'humancoin_datasets.lerobot_stereo_rectification.L3.run'),
-         ('--ffmpeg', args.ffmpeg)),
-        ('review', ('third_party/argus/review/L3/run.py',), review_options),
-    ]
-    for stage, program, options in stages:
-        code = run(f'{label}/{stage}', program, '--source', session, '--workers', 1, *options)
-        if code:
-            return dict(status='failed', stage=stage, returncode=code)
-    return dict(status='passed')
+    return {
+        'qc': (('-m', 'humancoin_datasets.lerobot_headband_integrity.L3.run'),
+               ('--ffprobe', args.ffprobe)),
+        'rectify': (('-m', 'humancoin_datasets.lerobot_stereo_rectification.L3.run'),
+                    ('--ffmpeg', args.ffmpeg, '--encoder-threads', args.encoder_threads)),
+        'review': (('third_party/argus/review/L3/run.py',), review_options),
+    }
 
 
-def process_batch(args, csv_path):
+def download_batch(args, csv_path):
     uris = read_batch(csv_path)
     for uri in uris:
         if SESSION.fullmatch(uri) is None:
@@ -68,18 +63,61 @@ def process_batch(args, csv_path):
            '--batch-csv', csv_path, '--output-dir', batch, '--ks3-tool', args.ks3_tool,
            '--ks3-config', args.ks3_config, '--jobs', args.download_jobs):
         print(f'[{batch.name}] Download failed; batch stopped', flush=True)
-        return False
+        return None
+    return batch, names, state_path, state
 
-    with ThreadPoolExecutor(max_workers=args.workers) as pool:
-        futures = {pool.submit(process_session, args, batch / name): name for name in names}
-        for future in as_completed(futures):
-            state['sessions'][futures[future]] = future.result()
-            atomic_json(state_path, state)
-    state['complete'] = True
-    atomic_json(state_path, state)
-    failed = sum(result['status'] == 'failed' for result in state['sessions'].values())
-    print(f'[{batch.name}] {len(names)-failed} passed, {failed} failed', flush=True)
-    return failed == 0
+
+def process_batches(args, batches):
+    commands = stage_commands(args)
+    next_stage = {'qc': 'rectify', 'rectify': 'review'}
+    failed = False
+    with ExitStack() as stack:
+        downloads = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        pools = {
+            stage: stack.enter_context(ThreadPoolExecutor(max_workers=workers))
+            for stage, workers in args.stage_workers.items()
+        }
+        pending = {
+            downloads.submit(download_batch, args, csv_path): None
+            for csv_path in batches
+        }
+
+        def submit(stage, batch_data, name):
+            batch = batch_data[0]
+            program, options = commands[stage]
+            future = pools[stage].submit(
+                run, f'{name}/{stage}', program, '--source', batch / name, '--workers', 1, *options
+            )
+            pending[future] = (stage, batch_data, name)
+
+        while pending:
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                task = pending.pop(future)
+                outcome = future.result()
+                if task is None:
+                    if outcome is None:
+                        failed = True
+                    else:
+                        for name in outcome[1]:
+                            submit('qc', outcome, name)
+                    continue
+                stage, batch_data, name = task
+                if outcome == 0 and stage in next_stage:
+                    submit(next_stage[stage], batch_data, name)
+                    continue
+                batch, names, state_path, state = batch_data
+                if outcome:
+                    state['sessions'][name] = dict(status='failed', stage=stage, returncode=outcome)
+                    failed = True
+                else:
+                    state['sessions'][name] = dict(status='passed')
+                state['complete'] = len(state['sessions']) == len(names)
+                atomic_json(state_path, state)
+                if state['complete']:
+                    failures = sum(r['status'] == 'failed' for r in state['sessions'].values())
+                    print(f'[{batch.name}] {len(names)-failures} passed, {failures} failed', flush=True)
+    return int(failed)
 
 
 def main(argv=None):
@@ -94,7 +132,11 @@ def main(argv=None):
     parser.add_argument('--end-date', type=date.fromisoformat)
     parser.add_argument('--upload-dir', default='ks3://baai-eai-pwm/L3/batch_csv/')
     parser.add_argument('--batch-size', type=int, default=100)
-    parser.add_argument('--workers', type=int, default=1)
+    parser.add_argument('--workers', type=int, help='Fallback worker count for each stage')
+    parser.add_argument('--qc-workers', type=int, help='QC concurrency (default: 8)')
+    parser.add_argument('--rectify-workers', type=int, help='Rectification concurrency (default: 8)')
+    parser.add_argument('--review-workers', type=int, help='Annotation concurrency (default: 4)')
+    parser.add_argument('--encoder-threads', type=int, default=4, help='FFmpeg threads per camera')
     parser.add_argument('--download-jobs', type=int, default=64)
     parser.add_argument('--ks3-tool', default='/opt/ks3/ks3util-2.18')
     parser.add_argument('--ks3-config', default='/opt/ks3/ks3util-config-team')
@@ -119,7 +161,13 @@ def main(argv=None):
             parser.error('--batch selects existing batch_NNNNNNN files and cannot be combined with dates')
     elif not dates:
         parser.error('Provide dates, --batch, or --start-batch and --end-batch')
-    if min(args.workers, args.download_jobs, args.batch_size) < 1:
+    args.stage_workers = {}
+    for stage, default in (('qc', 8), ('rectify', 8), ('review', 4)):
+        workers = getattr(args, f'{stage}_workers')
+        if workers is None:
+            workers = args.workers if args.workers is not None else default
+        args.stage_workers[stage] = workers
+    if min(*args.stage_workers.values(), args.download_jobs, args.batch_size, args.encoder_threads) < 1:
         parser.error('Worker, download job and batch counts must be positive')
     if not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
         parser.error('--sample-fps must be finite and positive')
@@ -151,10 +199,7 @@ def main(argv=None):
                 batches = [args.csv_dir / f'{name}.csv' for name in dict.fromkeys(args.batch)]
             if not batches:
                 raise ValueError('No batch CSVs selected')
-            failed = 0
-            for csv_path in batches:
-                failed += not process_batch(args, csv_path)
-            return int(bool(failed))
+            return process_batches(args, batches)
     except (OSError, ValueError) as exc:
         parser.exit(1, f'{exc}\n')
 

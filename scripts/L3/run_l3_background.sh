@@ -7,7 +7,7 @@ python=${PIPELINE_PYTHON:-/opt/ego/bin/python}
 log_dir=${L3_LOG_DIR:-"$repo/logs/L3"}
 
 if (( $# == 0 )); then
-  set -- --start-batch 1 --end-batch 13 --workers 4
+  set -- --start-batch 1 --end-batch 13
 fi
 if [[ $1 == --help || $1 == -h ]]; then
   exec "$python" scripts/L3/batch_pipeline.py --help
