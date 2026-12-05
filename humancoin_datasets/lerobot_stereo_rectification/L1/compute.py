@@ -186,7 +186,8 @@ def publish_files(staging, root, staging_base=None):
 
 def rectify_episode(ctx, episode, *, balance=0., ffmpeg="ffmpeg",
                     center_crop_calibration=True, dry_run=False, skip_existing=True,
-                    camera_names=None, geometry=None, calibration_source=None, work_root=None, write_frame_mapping=True, full_decode_validation=True):
+                    camera_names=None, geometry=None, calibration_source=None, work_root=None,
+                    write_frame_mapping=True, full_decode_validation=True, encoder_threads=2):
     import cv2
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -271,6 +272,7 @@ def rectify_episode(ctx, episode, *, balance=0., ffmpeg="ffmpeg",
         counts = {}
         for side, cap, crop, maps_side in zip(("left", "right"), captures, crops, maps):
             encoder = Encoder(staging / video_relative[side], size, ctx.fps(camera_names[side]), ffmpeg,
+                              threads=encoder_threads,
                               **({"log_path": staging_base / "logs" / f"{prefix}{episode.name}_{side}.ffmpeg.log"} if work_root is not None else {}))
             encoders.append(encoder)
             count = 0
