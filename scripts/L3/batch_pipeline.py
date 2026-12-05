@@ -85,6 +85,8 @@ def main(argv=None):
     parser.add_argument('--raw-dir', type=Path, default=DATA / 'raw')
     parser.add_argument('--state-dir', type=Path)
     parser.add_argument('--batch', action='append', help='Existing batch name, repeatable')
+    parser.add_argument('--start-batch', type=int, help='First existing batch number, inclusive')
+    parser.add_argument('--end-batch', type=int, help='Last existing batch number, inclusive')
     parser.add_argument('--start-date', type=date.fromisoformat)
     parser.add_argument('--end-date', type=date.fromisoformat)
     parser.add_argument('--upload-dir', default='ks3://baai-eai-pwm/L3/batch_csv/')
@@ -99,12 +101,20 @@ def main(argv=None):
     parser.add_argument('--structured-model')
     parser.add_argument('--sample-fps', type=float, default=2)
     args = parser.parse_args(argv)
+    if args.start_batch is not None or args.end_batch is not None:
+        if args.start_batch is None or args.end_batch is None:
+            parser.error('--start-batch and --end-batch must be provided together')
+        if args.batch or args.start_date or args.end_date:
+            parser.error('A batch range cannot be combined with --batch or dates')
+        if not 1 <= args.start_batch <= args.end_batch:
+            parser.error('Batch numbers must satisfy 1 <= start <= end')
+        args.batch = [f'batch_{number:07d}' for number in range(args.start_batch, args.end_batch + 1)]
     dates = args.start_date is not None and args.end_date is not None
     if args.batch:
         if args.start_date or args.end_date or any(not BATCH_NAME.fullmatch(name) for name in args.batch):
             parser.error('--batch selects existing batch_NNNNNNN files and cannot be combined with dates')
     elif not dates:
-        parser.error('Provide --start-date and --end-date, or select existing CSVs with --batch')
+        parser.error('Provide dates, --batch, or --start-batch and --end-batch')
     if min(args.workers, args.download_jobs, args.batch_size) < 1:
         parser.error('Worker, download job and batch counts must be positive')
     if not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
