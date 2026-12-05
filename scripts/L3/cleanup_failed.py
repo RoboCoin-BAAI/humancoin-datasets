@@ -14,11 +14,23 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--raw-dir', type=Path, default=DATA / 'raw')
     parser.add_argument('--state-dir', type=Path)
-    parser.add_argument('--batch', action='append', required=True, help='Batch name, repeatable')
+    parser.add_argument('--batch', action='append', help='Batch name, repeatable')
+    parser.add_argument('--start-batch', type=int, help='First batch number, inclusive')
+    parser.add_argument('--end-batch', type=int, help='Last batch number, inclusive')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='List candidates (default)')
     mode.add_argument('--apply', action='store_true', help='Delete the listed session directories')
     args = parser.parse_args(argv)
+    if args.start_batch is not None or args.end_batch is not None:
+        if args.start_batch is None or args.end_batch is None:
+            parser.error('--start-batch and --end-batch must be provided together')
+        if args.batch:
+            parser.error('A batch range cannot be combined with --batch')
+        if not 1 <= args.start_batch <= args.end_batch:
+            parser.error('Batch numbers must satisfy 1 <= start <= end')
+        args.batch = [f'batch_{number:07d}' for number in range(args.start_batch, args.end_batch + 1)]
+    if not args.batch:
+        parser.error('Provide --batch or --start-batch and --end-batch')
     if any(not BATCH_NAME.fullmatch(name) for name in args.batch):
         parser.error('--batch must be a batch_NNNNNNN name')
 
