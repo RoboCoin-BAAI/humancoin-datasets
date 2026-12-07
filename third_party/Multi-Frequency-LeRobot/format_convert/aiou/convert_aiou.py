@@ -23,7 +23,7 @@ from mcap_ros2.decoder import DecoderFactory
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
-from format_convert.aiou.stereo import LEFT_ID, RIGHT_ID, calibration
+from format_convert.aiou.stereo import LEFT_ID, RIGHT_ID, _sensor_map, calibration
 from format_convert.field_naming import MOTION_FEATURES, image_feature
 
 spec = importlib.util.spec_from_file_location("mf_layout", REPO / "src/mf_lerobot/utils.py")
@@ -452,8 +452,10 @@ def _intrinsics(stereo):
     intrinsics = {}
     for side, projection in (("left", "P1"), ("right", "P2")):
         matrix = stereo["params"][projection]
+        width, height = stereo["size"]
         values = dict(fx=float(matrix[0, 0]), fy=float(matrix[1, 1]),
-                      cx=float(matrix[0, 2]), cy=float(matrix[1, 2]))
+                      cx=float(matrix[0, 2]), cy=float(matrix[1, 2]),
+                      width=int(width), height=int(height))
         if (not all(math.isfinite(values[name]) for name in values)
                 or values["fx"] <= 0 or values["fy"] <= 0):
             raise ValueError(f"Invalid rectified intrinsics for {side}")
@@ -547,6 +549,7 @@ def _write_segment(source, annotation, stage, final, index, total,
     params_path.parent.mkdir(parents=True, exist_ok=True)
     params_path.write_text(yaml.safe_dump(dict(
         **{key: value.tolist() for key, value in stereo["params"].items()},
+        rectified={key: stereo["params"][key].tolist() for key in ("R1", "R2", "P1", "P2", "Q")},
         balance=stereo["balance"], resolution=list(stereo["size"]),
         input_crops=[[0, 0, *stereo["input_size"]], [0, 0, *stereo["input_size"]]],
         frame_policy="source_order",
@@ -575,8 +578,109 @@ def _write_segment(source, annotation, stage, final, index, total,
         pinhole_replaced=stereo["pinhole_replaced"],
         source_intrinsics={side: matrix.tolist() for side, matrix in stereo["source_intrinsics"].items()},
         source_distortion={side: coeffs.tolist() for side, coeffs in stereo["source_distortion"].items()}))
+    ensure_vio_calibration(stage, source)
     return dict(output=str(final), frames=count, tasks=len(tasks),
                 start_s=float(timestamps[0]), end_s=float(timestamps[-1]))
+
+
+def _pose_matrix(pose, name):
+    """X_dst = R @ X_src + T, with T converted from millimeters to meters."""
+    rotation = np.asarray(pose["R"], dtype=float).reshape(3, 3)
+    translation = np.asarray(pose["T"], dtype=float).reshape(3) / 1000.0
+    if not np.isfinite(rotation).all() or not np.isfinite(translation).all():
+        raise ValueError(f"Non-finite extrinsic: {name}")
+    if not np.allclose(rotation @ rotation.T, np.eye(3), atol=1e-5) or not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-5):
+        raise ValueError(f"Extrinsic is not a rotation: {name}")
+    transform = np.eye(4)
+    transform[:3, :3] = rotation
+    transform[:3, 3] = translation
+    return transform
+
+
+def _matrix_rows(transform):
+    return [[float(value) for value in row] for row in np.asarray(transform, dtype=float)]
+
+
+def _kalibr_camera(sensor, transform, overlaps, topic):
+    params = sensor.get("params") or {}
+    intrinsic = params.get("Intrinsic") or {}
+    matrix = np.asarray(intrinsic.get("K"), dtype=float).reshape(3, 3)
+    distortion = np.asarray(intrinsic.get("D"), dtype=float).reshape(-1)
+    width, height = params.get("width"), params.get("height")
+    if matrix.shape != (3, 3) or distortion.shape != (4,) or not isinstance(width, int) or not isinstance(height, int):
+        raise ValueError(f"Incomplete camera calibration for {sensor.get('eternalId')}")
+    return dict(
+        T_cam_imu=_matrix_rows(transform), cam_overlaps=list(overlaps), camera_model="pinhole",
+        distortion_coeffs=[float(value) for value in distortion], distortion_model="equidistant",
+        intrinsics=[float(matrix[0, 0]), float(matrix[1, 1]), float(matrix[0, 2]), float(matrix[1, 2])],
+        resolution=[width, height], rostopic=topic, timeshift_cam_imu=0.0)
+
+
+def ensure_vio_calibration(segment, raw):
+    """Write the Kalibr files VIO reads, using device_meta while the raw episode still exists."""
+    segment, raw = Path(segment), Path(raw)
+    if not (raw / "device_meta.json").is_file():
+        raise ValueError(f"Missing device_meta.json: {raw / 'device_meta.json'}")
+    sensors = _sensor_map(raw)
+    left_pose = ((sensors[LEFT_ID].get("params") or {}).get("Extrinsic") or {}).get("cam_imu")
+    if not isinstance(left_pose, dict):
+        raise ValueError(f"{LEFT_ID} has no cam_imu extrinsic")
+    calibration_dir = segment / "calibrations"
+    rectify_path = calibration_dir / "rectify_params.yaml"
+    manifest_path = calibration_dir / "dataset_manifest.json"
+    rectify = yaml.safe_load(rectify_path.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    left_to_right = np.asarray(rectify["left_to_right"], dtype=float)
+    if left_to_right.shape != (4, 4) or not np.isfinite(left_to_right).all():
+        raise ValueError("left_to_right must be a finite 4x4 transform")
+    left_imu = _pose_matrix(left_pose, "cam0.T_cam_imu")
+    right_imu = left_to_right @ left_imu
+    imucam = dict(
+        cam0=_kalibr_camera(sensors[LEFT_ID], left_imu, [1], "/fisheye/left/image_raw/compressed"),
+        cam1=_kalibr_camera(sensors[RIGHT_ID], right_imu, [0], "/fisheye/right/image_raw/compressed"))
+    chain = dict(
+        cam0={key: value for key, value in imucam["cam0"].items() if key not in ("T_cam_imu", "timeshift_cam_imu")},
+        cam1={key: value for key, value in imucam["cam1"].items() if key not in ("T_cam_imu", "timeshift_cam_imu")})
+    chain["cam1"]["T_cn_cnm1"] = _matrix_rows(left_to_right)
+    episode = next((segment / "data").glob("chunk-*/episode_*"), None)
+    imu_path = None if episode is None else episode / "observation.imu.parquet"
+    if imu_path is None or not imu_path.is_file():
+        raise ValueError(f"Missing IMU parquet under {segment}")
+    times = pq.read_table(imu_path, columns=["timestamp"])["timestamp"].to_numpy()
+    if len(times) < 2 or float(times[-1]) <= float(times[0]):
+        raise ValueError("IMU parquet has no usable time span")
+    rate = float((len(times) - 1) / (float(times[-1]) - float(times[0])))
+    eye3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    imu = dict(imu0=dict(
+        T_i_b=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+        accelerometer_noise_density=2.0e-3, accelerometer_random_walk=3.0e-3,
+        gyroscope_noise_density=1.6968e-4, gyroscope_random_walk=1.9393e-5,
+        model="kalibr", time_offset=0.0, update_rate=rate, rostopic="/imu_data_raw",
+        Tw=eye3, R_IMUtoGYRO=eye3, Ta=eye3, R_IMUtoACC=eye3,
+        Tg=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]))
+    for name, document in (("camera_imu-camchain-imucam.yaml", imucam),
+                           ("camera-camchain.yaml", chain),
+                           ("camera_imu-imu.yaml", imu)):
+        (calibration_dir / name).write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+    if not isinstance(rectify.get("rectified"), dict) or any(key not in rectify["rectified"] for key in ("R1", "R2")):
+        rectify["rectified"] = {key: rectify[key] for key in ("R1", "R2", "P1", "P2", "Q")}
+        rectify_path.write_text(yaml.safe_dump(rectify, sort_keys=False), encoding="utf-8")
+    changed = False
+    for side in ("left", "right"):
+        video = manifest["videos"][side]
+        intrinsics = manifest["intrinsics"][side]
+        for key in ("width", "height"):
+            if intrinsics.get(key) != video[key]:
+                intrinsics[key] = video[key]
+                changed = True
+    if changed:
+        write_json(manifest_path, manifest)
+    geometry_path = calibration_dir / "source_geometry.json"
+    if geometry_path.is_file():
+        geometry = json.loads(geometry_path.read_text(encoding="utf-8"))
+        geometry["imu_noise"] = "euroc_placeholder_device_meta_has_no_imu_noise"
+        geometry["timeshift_cam_imu_s"] = 0.0
+        write_json(geometry_path, geometry)
 
 
 def episodes(source):

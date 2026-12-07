@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.3)
 
-# Find ROS build system
-find_package(catkin QUIET COMPONENTS roscpp rosbag tf std_msgs geometry_msgs sensor_msgs nav_msgs visualization_msgs image_transport cv_bridge ov_core ov_init)
+# Find ROS build system. Skip when ROS is disabled: catkinConfig hard-errors on
+# a missing empy even under QUIET, and a sourced Noetic install is still visible via PATH.
+if (ENABLE_ROS)
+    find_package(catkin QUIET COMPONENTS roscpp rosbag tf std_msgs geometry_msgs sensor_msgs nav_msgs visualization_msgs image_transport cv_bridge ov_core ov_init)
+endif ()
 
 # Describe ROS project
 if (catkin_FOUND AND ENABLE_ROS)

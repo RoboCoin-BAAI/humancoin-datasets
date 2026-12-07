@@ -1,16 +1,26 @@
 """Process an aiouszhineng batch one episode at a time.
 
-Download, conversion, and the load check cover every segment of an episode first.
-Each segment is then annotated and uploaded before the next segment starts.
+Download, then convert the whole episode. Conversion keeps every decoded frame.
+Head-trajectory estimation uses Basalt stereo+IMU. It re-estimates the stereo
+extrinsic from the raw mcap, re-rectifies that window, then runs basalt_vio
+with IMU. This is the path that stayed metric on episode_00001. The load check, face blur,
+structured annotation, and classified upload run only after that trajectory step.
+A trajectory quality failure is recorded and does not stop later stages; a
+trajectory that produces no pose still stops the episode. Local raw data and
+converted segments are deleted only after the upload is verified.
+Annotation reads DASHSCOPE_API_KEY and DASHSCOPE_BASE_URL from the environment,
+or from ~/.config/aiouzhineng/annotate.env when the environment does not set them.
 """
 
 import argparse
+import csv
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -25,7 +35,7 @@ from humancoin_datasets.download_data.base.run import read_batch
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.aiou.run import plan as upload_plan
 
-STAGES = ("download", "convert", "load", "quality", "annotate", "upload")
+STAGES = ("download", "convert", "vio", "load", "quality", "blur", "annotate", "upload")
 EPISODE = re.compile(
     r"episode_[0-9]{5}_[0-9]{4}_[0-9]{2}_[0-9]{2}_[0-9]{2}_[0-9]{2}_[0-9]{2}"
 )
@@ -102,6 +112,49 @@ def skipped_row(batch, result):
                 error=error, source=result.get("identity", {}).get("source"), time=now())
 
 
+def completed_rows(paths, results):
+    """One row per uploaded segment. An episode with no upload keeps its original path."""
+    by_episode = {result.get("episode"): result for result in results}
+    rows = []
+    for source in paths:
+        name = source.rstrip("/").rsplit("/", 1)[-1]
+        upload = ((by_episode.get(name) or {}).get("stages") or {}).get("upload") or {}
+        destinations = [prefix(item["destination_uri"]) for item in upload.get("result") or []
+                        if item.get("destination_uri")]
+        source = prefix(source)
+        rows.extend((source, destination) for destination in destinations)
+        if not destinations:
+            rows.append((source, ""))
+    return rows
+
+
+def write_completed_csv(path, rows):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name("." + path.name + ".tmp")
+    try:
+        with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["原始数据路径", "上传路径"])
+            writer.writerows(rows)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def publish_completed_csv(client, report, batch_id, source_root, paths, results):
+    local = report / (batch_id + "_completed.csv")
+    rows = completed_rows(paths, results)
+    write_completed_csv(local, rows)
+    uri = source_root + "batch_csv_completed/" + batch_id + ".csv"
+    client.copy(str(local), uri)
+    matches = [item for item in client.objects(uri) if item["uri"] == uri]
+    if len(matches) != 1 or matches[0]["size"] != local.stat().st_size:
+        raise RuntimeError("Completed batch CSV size verification failed: " + uri)
+    print(f"Completed CSV verified: {uri} ({len(rows)} rows)", flush=True)
+    return uri
+
+
 def append_error(report_root, row):
     path = Path(report_root) / "errors.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -134,6 +187,8 @@ def process_episode(uri, args, client, report):
     record = json.loads(record_path.read_text()) if record_path.exists() else dict(
         episode=name, identity=identity, identity_hash=identity_hash,
         stages={stage: {"status": "pending"} for stage in STAGES})
+    for stage in STAGES:
+        record["stages"].setdefault(stage, {"status": "pending"})
     if record.get("identity_hash") != identity_hash:
         previous_identity = dict(record.get("identity", {}))
         previous_identity["destination"] = identity["destination"]
@@ -183,47 +238,54 @@ def process_episode(uri, args, client, report):
         return record
 
     def publish_segments(converted):
-        """Annotate one segment and upload it before starting the next segment."""
-        annotate_prev = record["stages"]["annotate"]
+        """Blur, annotate, and upload one segment before starting the next.
+
+        Head trajectory has already been estimated for every segment.
+        """
         upload_prev = record["stages"]["upload"]
         done_names = [item for item in upload_prev.get("segments_done") or [] if isinstance(item, str)]
         results = list(upload_prev.get("result") or [])
-        record["stages"]["annotate"] = dict(
-            status="running", started_at=now(), attempts=annotate_prev.get("attempts", 0) + 1)
-        record["stages"]["upload"] = dict(
-            status="running", started_at=now(), attempts=upload_prev.get("attempts", 0) + 1,
-            segments_done=done_names, result=results)
+        for stage in ("blur", "annotate", "upload"):
+            previous = record["stages"][stage]
+            record["stages"][stage] = dict(
+                status="running", started_at=now(), attempts=previous.get("attempts", 0) + 1,
+                **({"segments_done": done_names, "result": results} if stage == "upload" else {}))
         atomic_json(record_path, record)
         uploaded = set(done_names)
-        annotate_log = report / (name + "_annotate.log")
+        logs = {stage: report / (name + "_" + stage + ".log") for stage in ("blur", "annotate", "upload")}
         for segment in converted:
+            step = "blur"
             try:
-                if segment.name not in uploaded and not (segment / ANNOTATION).is_file():
+                if segment.name in uploaded:
+                    continue
+                print(f"{name}: blur {segment.name}", flush=True)
+                run_logged_stage("blur", args, raw, logs["blur"], segment)
+                step = "annotate"
+                if not (segment / ANNOTATION).is_file():
                     print(f"{name}: annotate {segment.name}", flush=True)
-                    run_logged_stage("annotate", args, segment, annotate_log, segment)
+                    run_logged_stage("annotate", args, raw, logs["annotate"], segment)
                     if not (segment / ANNOTATION).is_file():
                         raise ValueError(f"Annotate produced no annotation: {segment.name}")
-                if segment.name not in uploaded:
-                    print(f"{name}: upload {segment.name}", flush=True)
-                    ready, rejected = upload_plan(segment, args.destination)
-                    if rejected or len(ready) != 1:
-                        message = rejected[0]["error"] if rejected else "Upload plan did not return one segment"
-                        print(f"ERROR {segment}: {message}", flush=True)
-                        raise ValueError(message)
-                    results.append(client.upload_directory(
-                        segment, ready[0]["destination"], recursive_copy=True,
-                        exclude=("annotation/argus",)))
-                    uploaded.add(segment.name)
-                    done_names = [path.name for path in converted if path.name in uploaded]
-                    record["stages"]["upload"].update(segments_done=done_names, result=results)
-                    atomic_json(record_path, record)
+                step = "upload"
+                print(f"{name}: upload {segment.name}", flush=True)
+                ready, rejected = upload_plan(segment, args.destination)
+                if rejected or len(ready) != 1:
+                    message = rejected[0]["error"] if rejected else "Upload plan did not return one segment"
+                    print(f"ERROR {segment}: {message}", flush=True)
+                    raise ValueError(message)
+                results.append(client.upload_directory(
+                    segment, ready[0]["destination"], recursive_copy=True,
+                    exclude=("annotation/argus",)))
+                uploaded.add(segment.name)
+                done_names = [path.name for path in converted if path.name in uploaded]
+                record["stages"]["upload"].update(segments_done=done_names, result=results)
+                atomic_json(record_path, record)
             except Exception as error:
-                stage = "upload" if (segment / ANNOTATION).is_file() else "annotate"
-                log = annotate_log if stage == "annotate" else report / (name + "_upload.log")
-                return fail(stage, error, log, segment)
+                return fail(step, error, logs[step], segment)
         finished = now()
         names = [path.name for path in converted]
-        record["stages"]["annotate"].update(status="done", finished_at=finished, segments=names)
+        for stage in ("blur", "annotate"):
+            record["stages"][stage].update(status="done", finished_at=finished, segments=names)
         record["stages"]["upload"].update(
             status="done", finished_at=finished, result=results, segments_done=names)
         atomic_json(record_path, record)
@@ -251,7 +313,20 @@ def process_episode(uri, args, client, report):
             atomic_json(record_path, record)
             print(f"REUSE {name}: {stage}", flush=True)
             continue
-        if stage in ("annotate", "upload"):
+        if stage == "vio" and converted and all(published_vio(path) is not None for path in converted):
+            existing = [published_vio(path) for path in converted]
+            failures = [dict(segment=path.name, reasons=item.get("reasons") or [])
+                        for path, item in zip(converted, existing)
+                        if item.get("status") == "failed_quality"]
+            reused = dict(previous, status="done", reused=True, completion_basis="existing_artifact",
+                          segments=[path.name for path in converted])
+            if failures:
+                reused["quality_failures"] = failures
+            record["stages"][stage] = reused
+            atomic_json(record_path, record)
+            print(f"REUSE {name}: {stage}", flush=True)
+            continue
+        if stage in ("blur", "annotate", "upload"):
             continue
         record["stages"][stage] = dict(status="running", started_at=now(),
                                       attempts=previous.get("attempts", 0) + 1)
@@ -264,6 +339,20 @@ def process_episode(uri, args, client, report):
             elif stage == "convert":
                 converted = run_convert()
                 record["stages"][stage]["segments"] = [path.name for path in converted]
+            elif stage == "vio":
+                if not converted:
+                    raise ValueError(f"Convert produced no complete segments: {name}")
+                failures = []
+                for segment in converted:
+                    print(f"{name}: vio {segment.name}", flush=True)
+                    vio_result = run_logged_stage("vio", args, raw, log, segment)
+                    if vio_result and vio_result.get("status") == "failed_quality":
+                        failures.append(dict(segment=segment.name,
+                                              reasons=vio_result.get("reasons") or []))
+                        print(f"{name}: vio quality failed, continue {segment.name}", flush=True)
+                record["stages"][stage]["segments"] = [path.name for path in converted]
+                if failures:
+                    record["stages"][stage]["quality_failures"] = failures
             elif stage == "load":
                 run_load(converted)
             record["stages"][stage].update(status="done", finished_at=now())
@@ -282,18 +371,106 @@ def process_episode(uri, args, client, report):
     return record
 
 
+def published_vio(segment):
+    """Return a finished trajectory result when the pose has already been published."""
+    pose = segment / "data/chunk-000/episode_000000/observation.relative_head_pose.parquet"
+    selection_path = segment / "vio/chunk-000/episode_000000/fallback_selection.json"
+    if not pose.is_file() or not selection_path.is_file():
+        return None
+    selection = json.loads(selection_path.read_text(encoding="utf-8"))
+    attempts = [item for item in selection.get("attempts") or [] if isinstance(item, dict)]
+    if not attempts or attempts[-1].get("status") not in ("done", "failed_quality"):
+        return None
+    quality = attempts[-1].get("quality") or {}
+    return dict(status=attempts[-1]["status"], reasons=list(quality.get("reasons") or []),
+                reused=True)
+
+
+def vio_log_result(log, segment):
+    """Read the last trajectory result for this segment from the stage log."""
+    found = None
+    prefix = str(segment)
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        episode = item.get("episode")
+        if isinstance(episode, str) and episode.startswith(prefix) and item.get("status"):
+            quality = item.get("quality") or {}
+            found = dict(status=item["status"], reasons=list(quality.get("reasons") or []),
+                         error=item.get("error"))
+    return found
+
+
+def annotation_credentials():
+    """Resolve the Qwen endpoint without storing it in the repository."""
+    names = ("DASHSCOPE_API_KEY", "DASHSCOPE_BASE_URL")
+    values = {name: os.environ.get(name, "").strip() for name in names}
+    path = Path.home() / ".config/aiouzhineng/annotate.env"
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip().strip("'\"" )
+            if key in values and not values[key]:
+                values[key] = value
+    missing = [name for name in names if not values[name]]
+    if missing:
+        raise ValueError("Set " + " and ".join(missing) + f", or write them to {path}")
+    return values
+
+
 def run_logged_stage(stage, args, source, log, segment=None):
     log.parent.mkdir(parents=True, exist_ok=True)
     if stage == "convert":
         values = [args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/aiou/convert_aiou.py",
                   "--source", source, "--output-dir", args.output_root / args.batch_id, "--ffmpeg", args.ffmpeg]
+    elif stage == "blur":
+        values = [args.python, "-m", "humancoin_datasets.video_privacy_blur.base",
+                  "--root", segment, "--device", args.blur_device, "--weights", args.face_weights,
+                  "--state-dir", args.report_root / "privacy_blur", "--threads", args.blur_threads]
+    elif stage == "vio":
+        existing = published_vio(segment)
+        if existing is not None:
+            print(f"REUSE {segment.name}: vio {existing['status']}", flush=True)
+            return existing
+        # Keep Kalibr yamls available for other tools; Basalt also reads cam_imu from them.
+        sys.path.insert(0, str(REPO / "third_party/Multi-Frequency-LeRobot"))
+        from format_convert.aiou.convert_aiou import ensure_vio_calibration
+        ensure_vio_calibration(segment, source)
+        work = args.report_root / "basalt_work" / args.batch_id / segment.name
+        values = [args.python, "-m", "humancoin_datasets.lerobot_basalt_vio.run_segment",
+                  "--segment", segment, "--out", work, "--publish-segment", segment,
+                  "--raw-mcap", source / "dataset.mcap", "--threads", args.basalt_threads]
     else:
         values = [args.python, REPO / "third_party/argus/review/base/run.py",
                   "--data", segment / VIDEO, "--output", segment / ANNOTATION,
                   "--model", args.model, "--sample-fps", args.sample_fps, "--cap", "0"]
+    environment = None
+    if stage == "annotate":
+        environment = os.environ.copy()
+        environment.pop("XMSXB_API_KEY", None)
+        environment.update(args.annotation_env)
     with log.open("a", encoding="utf-8") as stream:
-        subprocess.run([str(value) for value in values], cwd=REPO, check=True,
-                       stdout=stream, stderr=subprocess.STDOUT)
+        completed = subprocess.run([str(value) for value in values], cwd=REPO, env=environment,
+                                   stdout=stream, stderr=subprocess.STDOUT)
+    if stage != "vio":
+        if completed.returncode:
+            raise subprocess.CalledProcessError(completed.returncode, values)
+        return None
+    result = vio_log_result(log, segment)
+    if result and result["status"] == "failed_quality":
+        return result
+    if completed.returncode == 2:
+        # Basalt published a pose but marked the track unstable.
+        return result or dict(status="failed_quality", reasons=["basalt_unstable"])
+    if completed.returncode:
+        message = (result or {}).get("error") or f"VIO exited {completed.returncode}"
+        raise RuntimeError(message)
+    return result or dict(status="done", reasons=[])
 
 
 def main(argv=None):
@@ -305,14 +482,19 @@ def main(argv=None):
     parser.add_argument("--output-root", type=Path, default=Path.home() / "data/aiouzhineng_humancoin")
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data/aiouzhineng_pipeline")
     parser.add_argument("--ks3-tool", type=Path, default=Path.home() / ".config/ks3/ks3util")
-    parser.add_argument("--ks3-config", type=Path, default=Path.home() / ".config/ks3/config-public")
+    parser.add_argument("--ks3-config", type=Path, default=Path.home() / ".config/ks3/config")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
+    parser.add_argument("--face-weights", type=Path, default=Path.home() / "data/models/yolov8n-face.pt")
+    parser.add_argument("--blur-device", choices=("cpu", "cuda", "auto"), default="cpu")
+    parser.add_argument("--blur-threads", type=int, default=4)
+    parser.add_argument("--openvins-root", type=Path, default=REPO / "third_party/open_vins")
+    parser.add_argument("--basalt-threads", type=int, default=8)
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=64)
     parser.add_argument("--workers", type=int, default=1,
-                        help="Concurrent episodes. Each episode is fully converted, then annotated and uploaded one segment at a time")
+                        help="Concurrent episodes. Each episode is converted and tracked, then checked, annotated, and uploaded one segment at a time")
     parser.add_argument("--limit", type=int, help="Process only the first N episodes of this batch")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--delete-local", dest="delete_local", action="store_true",
@@ -321,12 +503,18 @@ def main(argv=None):
                          help="Keep local episode data after upload (default)")
     parser.set_defaults(delete_local=False)
     args = parser.parse_args(argv)
-    if (args.jobs < 1 or args.workers < 1 or (args.limit is not None and args.limit < 1)
+    if (args.jobs < 1 or args.workers < 1 or args.blur_threads < 1 or args.basalt_threads < 1 or (args.limit is not None and args.limit < 1)
             or not math.isfinite(args.sample_fps) or args.sample_fps <= 0):
-        parser.error("jobs, workers, limit and sample-fps must be positive")
+        parser.error("jobs, workers, blur-threads, limit and sample-fps must be positive")
+    args.face_weights = args.face_weights.expanduser()
+    args.openvins_root = args.openvins_root.expanduser()
     for name in ("raw_root", "output_root", "report_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     args.source, args.destination = prefix(args.source), prefix(args.destination)
+    try:
+        args.annotation_env = annotation_credentials()
+    except ValueError as error:
+        parser.error(str(error))
     report = args.report_root / args.batch_id
     with batch_lock(report / ".lock"):
         client = KS3(args.ks3_tool, args.ks3_config)
@@ -366,6 +554,11 @@ def main(argv=None):
         skipped = sum(result["status"] != "done" for result in results)
         if skipped:
             print(f"Skipped {skipped} episodes. Recorded in {args.report_root / 'errors.jsonl'}", flush=True)
+        try:
+            publish_completed_csv(client, report, args.batch_id, args.source, paths, results)
+        except Exception as error:
+            print(f"Completed CSV upload failed: {error}", flush=True)
+            return 1
         return int(bool(skipped))
 
 
