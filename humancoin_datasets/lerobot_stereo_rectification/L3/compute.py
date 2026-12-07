@@ -40,6 +40,7 @@ def load_geometry(session, episode):
 
 
 def process_session(session, options):
+    options = {"encoder_threads": 4, **options}
     ctx = Context(Path(session))
     for camera in CAMERAS.values():
         feature = f'observation.images.{camera}'
@@ -54,5 +55,6 @@ def process_session(session, options):
             if not timestamps.is_file():
                 raise ValueError(f'Missing timestamp feature: {timestamps}')
         results.append(rectify_episode(ctx, episode, camera_names=CAMERAS,
-                       geometry=geometry, calibration_source=provenance, **options))
+                       geometry=geometry, calibration_source=provenance,
+                       parallel_cameras=True, **options))
     return results
