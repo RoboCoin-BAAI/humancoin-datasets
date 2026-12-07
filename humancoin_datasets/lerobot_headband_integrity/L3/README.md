@@ -1,28 +1,20 @@
 # L3 LeRobot 基础质检
 
-支持单个 session、batch 目录或整个 L3_lerobot 目录，递归发现 meta/info.json。
+支持单个 session、batch 目录或整个 L3_lerobot 目录。按 `L3-*/meta/info.json` 或 `batch_*/L3-*/meta/info.json` 的固定层级发现 session。
 写入各 session 的 annotation/quality_report.json。
 先检查四路头环图像（bright、left、right、bleft）的声明、视频和时间戳文件。
-图像文件齐全而 meta/calibrations.jsonl 缺失时，自动从匹配供体补齐标定。
-已有标定即使不合格也不会覆盖；无合格供体则标定检查失败。
-供体需目录 L3 编号及 collect_info.jsonl 的 collector_id 相同，hardware.ego_headband 型号相同，
-且标定结构检查通过。优先同 batch，再按 session 时间接近程度选择；
-不使用带 l3_calibration_repair.json 的已修复 session 作为供体。
-仅复制标定内容，按目标 episode 重建 episode_index、session，来源记录于
-annotation/l3_calibration_repair.json。原数据中的其他文件不修改。
+缺少 meta/calibrations.jsonl 时，标定检查失败。
 每次重新检查，视频使用 ffprobe 完整解码计数，不使用 L1 的缓存。
 
 ```bash
 /share/project/liuyou/humancoin/envs/ego/bin/python \
   /share/project/liuyou/humancoin/code/roboego-hand-vis/humancoin_datasets/lerobot_headband_integrity/L3/run.py \
   --source /share/project/liuyou/humancoin/data/L3_lerobot/batch_0000001 \
-  --calibration-root /share/project/liuyou/humancoin/data/L3_lerobot \
   --workers 4
 ```
 
 也支持项目根目录执行 `python -m humancoin_datasets.lerobot_headband_integrity.L3.run`。
 添加 `--dry-run` 只列出数据集；`--sessions-file` 接受所选 session 绝对路径的 JSON 列表。
---calibration-root 指定跨 batch 的供体搜索目录；未指定时 batch 输入默认搜索其父目录。
 依赖 Python 3.10+、pyarrow 和 PATH 中的 ffprobe，可用 --ffprobe 指定路径。
 退出码：0 全部通过（允许警告），1 存在失败，2 参数或数据集选择错误。
 
