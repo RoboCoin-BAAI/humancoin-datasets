@@ -64,7 +64,7 @@ def plan(video, output, arguments=(), keep_work=False):
                          '--rig', 'ego_head', *arguments])
 
 
-def execute(item):
+def execute(item, *, retry_once=False):
     from review.completed import completed_result
     from review.overwrite import job_lock
     from review.structured import finish_claim
@@ -86,7 +86,14 @@ def execute(item):
         filename = 'episode_structured.standard.schema.json'
         schema = json.loads((ROOT / 'review/schemas' / filename).read_text(encoding='utf-8'))
         Draft202012Validator.check_schema(schema)
-        result = subprocess.run(item['command'], cwd=ROOT, check=False)
+        command = item['command']
+        result = subprocess.run(command, cwd=ROOT, check=False)
+        if retry_once and result.returncode == 1:
+            flags = {arg.split('=', 1)[0] for arg in command}
+            if flags.isdisjoint({'--free', '--retry-received'}):
+                print('Base review failed; retrying once with prior work archived.', file=sys.stderr, flush=True)
+                retry_command = command if '--force' in flags else [*command, '--force']
+                result = subprocess.run(retry_command, cwd=ROOT, check=False)
         if result.returncode:
             return dict(status='failed', returncode=result.returncode, job=str(job))
         if '--free' in item['command']:
@@ -134,10 +141,12 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, required=True, help='Final structured JSON path')
     parser.add_argument('--keep-work', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--retry-once', action='store_true',
+                        help='Retry a failed paid review once with fresh work; may incur additional charges')
     args, extra = parser.parse_known_args(argv)
     try:
         item = plan(args.data, args.output, extra, args.keep_work)
-        result = item if args.dry_run else execute(item)
+        result = item if args.dry_run else execute(item, retry_once=args.retry_once)
     except Exception as exc:
         print(json.dumps(dict(status='failed', error=str(exc))), flush=True)
         return 1

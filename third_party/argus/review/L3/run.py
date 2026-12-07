@@ -28,7 +28,13 @@ def execution_start(session, video):
     selected = [r for r in rows if r.get('episode_index') == index]
     if len(selected) != 1:
         raise ValueError(f'Expected one qc_reports record for episode {index}')
-    markers = selected[0]['qc_report']['streams']['marker']['stats']['markers']['items']
+    markers = selected[0]
+    for key in ('qc_report', 'streams', 'marker', 'stats', 'markers', 'items'):
+        markers = markers.get(key) if isinstance(markers, dict) else None
+        if markers is None:
+            raise ValueError(f'Missing {key} for episode {index} in {path}; cannot determine EXEC_START')
+    if not isinstance(markers, list) or any(not isinstance(marker, dict) for marker in markers):
+        raise ValueError(f'Invalid EXEC_START marker list for episode {index} in {path}')
     starts = [m for m in markers if m.get('name') == 'EXEC_START' or m.get('tag') == 'EXEC_START']
     if len(starts) != 1:
         raise ValueError(f'Expected one EXEC_START marker in {path}')
@@ -264,16 +270,25 @@ def main(argv=None):
         # Preparation can retain symlinks to the original video under annotation.
         # Resolve aliases before planning: --force must still run each source once.
         videos = sorted({Path(video).resolve() for video in videos})
-        plans = [plan(v, extra, args.dataset_note, args.structured_only) for v in videos]
-        if len({item['job'] for item in plans}) != len(plans):
-            raise ValueError('Multiple source videos map to the same annotation job')
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
+    plans = []
+    failed = 0
+    for video in videos:
+        try:
+            plans.append(plan(video, extra, args.dataset_note, args.structured_only))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            failed += 1
+            print(json.dumps(dict(video=str(video), status='failed', error=str(exc)),
+                             ensure_ascii=False), flush=True)
+    if len({item['job'] for item in plans}) != len(plans):
+        parser.error('Multiple source videos map to the same annotation job')
+    if not plans:
+        return 2
     if args.dry_run:
         for item in plans:
             print(json.dumps(item, ensure_ascii=False), flush=True)
-        return 0
-    failed = 0
+        return int(bool(failed))
     pool = ThreadPoolExecutor(max_workers=args.workers)
     futures = [pool.submit(run_one, item) for item in plans]
     try:
@@ -292,7 +307,7 @@ def main(argv=None):
         raise
     else:
         pool.shutdown(wait=True)
-    print(json.dumps(dict(total=len(plans), failed=failed)))
+    print(json.dumps(dict(total=len(videos), failed=failed)))
     return int(bool(failed))
 
 
