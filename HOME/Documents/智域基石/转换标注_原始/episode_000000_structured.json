@@ -1,0 +1,1050 @@
+{
+  "schema_version": "1.0",
+  "episode_dir": "/tmp/argus-base/ac3c39b02d2fe915cf5230bc33a56acad87342aa456dbb04b38cf5cd79d34f3d/units/episode_000000",
+  "source": {
+    "file": "/tmp/argus-base/ac3c39b02d2fe915cf5230bc33a56acad87342aa456dbb04b38cf5cd79d34f3d/run_final/out/episode_000000.json",
+    "sha256": "c47286054290ddacee41465053c056e752715f893cfb57e517be7db157dfb83b"
+  },
+  "timesteps_s": [
+    0.0,
+    1.0,
+    2.0,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    7.0,
+    8.0,
+    9.0,
+    10.0,
+    11.0,
+    12.0,
+    13.0,
+    14.0,
+    15.0,
+    16.0,
+    17.0,
+    18.0,
+    19.0,
+    20.0,
+    21.0,
+    22.0,
+    23.0,
+    24.0,
+    25.0,
+    26.0,
+    27.0,
+    28.0,
+    29.0,
+    30.0,
+    31.0,
+    32.0,
+    33.0,
+    34.0,
+    35.0,
+    36.0,
+    37.0,
+    38.0,
+    39.0,
+    40.0,
+    41.0,
+    42.0,
+    43.0,
+    44.0,
+    45.0,
+    46.0,
+    47.0,
+    48.0,
+    49.0,
+    50.0,
+    51.0,
+    52.0,
+    53.0,
+    54.0,
+    55.0,
+    56.0,
+    57.0,
+    58.0,
+    59.0,
+    60.0,
+    61.0,
+    62.0,
+    63.0,
+    64.0,
+    65.0,
+    66.0,
+    67.0,
+    68.0,
+    69.0,
+    70.0,
+    71.0,
+    72.0,
+    73.0,
+    74.0,
+    75.0,
+    76.0,
+    77.0,
+    78.0,
+    79.0,
+    80.0,
+    81.0,
+    82.0,
+    83.0,
+    84.0,
+    85.0,
+    86.0,
+    87.0,
+    88.0,
+    89.0,
+    90.0,
+    91.0,
+    92.0,
+    93.0,
+    94.0,
+    95.0,
+    96.0,
+    97.0,
+    98.0,
+    99.0,
+    100.0,
+    101.0,
+    102.0,
+    103.0,
+    104.0,
+    105.0,
+    106.0,
+    107.0,
+    108.0,
+    109.0,
+    110.0,
+    111.0,
+    112.0,
+    113.0,
+    114.0,
+    115.0,
+    116.0,
+    117.0,
+    118.0,
+    119.0,
+    120.0,
+    121.0,
+    122.0,
+    123.0,
+    124.0,
+    125.0,
+    126.0,
+    127.0,
+    128.0,
+    129.0,
+    130.0,
+    131.0,
+    132.0,
+    133.0,
+    134.0,
+    135.0,
+    136.0,
+    137.0,
+    138.0,
+    139.0,
+    140.0,
+    141.0,
+    142.0,
+    143.0,
+    144.0,
+    145.0,
+    146.0,
+    147.0,
+    148.0,
+    149.0,
+    150.0,
+    151.0,
+    152.0,
+    153.0,
+    154.0,
+    155.0,
+    156.0,
+    157.0,
+    158.0,
+    159.0,
+    160.0,
+    161.0,
+    162.0,
+    163.0,
+    164.0,
+    165.0,
+    166.0,
+    167.0,
+    168.0,
+    168.133
+  ],
+  "finish_reason": "stop",
+  "objects": [
+    {
+      "name": "storage box",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "light wood",
+          "rectangular",
+          "open top"
+        ],
+        "additional": {}
+      },
+      "location": "center of workspace on table",
+      "original_attributes": [
+        "light wood",
+        "rectangular",
+        "open top"
+      ],
+      "raw_name": "wooden storage box"
+    },
+    {
+      "name": "plush toy",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "pink",
+          "soft",
+          "round"
+        ],
+        "additional": {}
+      },
+      "location": "inside wooden box",
+      "original_attributes": [
+        "pink",
+        "soft",
+        "round"
+      ],
+      "raw_name": "pink pig plush toy"
+    },
+    {
+      "name": "notebook",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "blue cover",
+          "rectangular"
+        ],
+        "additional": {}
+      },
+      "location": "inside wooden box",
+      "original_attributes": [
+        "blue cover",
+        "rectangular"
+      ],
+      "raw_name": "blue notebook"
+    },
+    {
+      "name": "calculator",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "white",
+          "rectangular",
+          "buttons"
+        ],
+        "additional": {}
+      },
+      "location": "inside wooden box",
+      "original_attributes": [
+        "white",
+        "rectangular",
+        "buttons"
+      ],
+      "raw_name": "white calculator"
+    },
+    {
+      "name": "book",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "orange cover",
+          "rectangular"
+        ],
+        "additional": {}
+      },
+      "location": "inside wooden box",
+      "original_attributes": [
+        "orange cover",
+        "rectangular"
+      ],
+      "raw_name": "orange book"
+    },
+    {
+      "name": "pouch",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "red",
+          "fabric",
+          "zippered"
+        ],
+        "additional": {}
+      },
+      "location": "inside wooden box",
+      "original_attributes": [
+        "red",
+        "fabric",
+        "zippered"
+      ],
+      "raw_name": "red pouch"
+    },
+    {
+      "name": "rolled paper",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "white",
+          "cylindrical",
+          "rolled"
+        ],
+        "additional": {}
+      },
+      "location": "inside wooden box",
+      "original_attributes": [
+        "white",
+        "cylindrical",
+        "rolled"
+      ],
+      "raw_name": "white rolled paper"
+    },
+    {
+      "name": "mat",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "grey",
+          "bone pattern",
+          "rectangular"
+        ],
+        "additional": {}
+      },
+      "location": "underneath wooden box",
+      "original_attributes": [
+        "grey",
+        "bone pattern",
+        "rectangular"
+      ],
+      "raw_name": "patterned mat"
+    },
+    {
+      "name": "fan",
+      "attributes": {
+        "color": null,
+        "material": null,
+        "shape": null,
+        "unclassified": [
+          "black",
+          "foldable"
+        ],
+        "additional": {}
+      },
+      "location": "right side of table",
+      "original_attributes": [
+        "black",
+        "foldable"
+      ],
+      "raw_name": "black fan"
+    }
+  ],
+  "scene": "A cluttered indoor workspace with a table covered in a grey patterned mat, surrounded by shelves and various household items.",
+  "subtask": [
+    {
+      "start_s": 0.0,
+      "end_s": 3.0,
+      "arm": "left",
+      "action": [
+        "grasp",
+        "lift"
+      ],
+      "object": "wooden storage box",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.1,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "grasp and lift wooden storage box"
+    },
+    {
+      "start_s": 3.0,
+      "end_s": 6.0,
+      "arm": "both",
+      "action": [
+        "align"
+      ],
+      "object": "wooden storage box",
+      "destination": "center of table",
+      "spatial_relation": "on patterned mat",
+      "contribution": "advancing",
+      "progress": 0.2,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "stabilize and position wooden storage box"
+    },
+    {
+      "start_s": 6.0,
+      "end_s": 9.0,
+      "arm": "right",
+      "action": [
+        "grasp"
+      ],
+      "object": "white calculator",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.3,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "reach and grasp white calculator"
+    },
+    {
+      "start_s": 9.0,
+      "end_s": 12.0,
+      "arm": "right",
+      "action": [
+        "insert"
+      ],
+      "object": "white calculator",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box next to blue notebook",
+      "contribution": "advancing",
+      "progress": 0.4,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place into box white calculator"
+    },
+    {
+      "start_s": 12.0,
+      "end_s": 15.0,
+      "arm": "right",
+      "action": [
+        "grasp"
+      ],
+      "object": "orange book",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.5,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "reach and grasp orange book"
+    },
+    {
+      "start_s": 15.0,
+      "end_s": 18.0,
+      "arm": "right",
+      "action": [
+        "insert"
+      ],
+      "object": "orange book",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box on top of calculator",
+      "contribution": "advancing",
+      "progress": 0.6,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place into box orange book"
+    },
+    {
+      "start_s": 18.0,
+      "end_s": 21.0,
+      "arm": "right",
+      "action": [
+        "arrange"
+      ],
+      "object": "orange book",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box",
+      "contribution": "advancing",
+      "progress": 0.65,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "notes": "repositioning for fit",
+      "text": "adjust items orange book"
+    },
+    {
+      "start_s": 21.0,
+      "end_s": 24.0,
+      "arm": "right",
+      "action": [
+        "grasp"
+      ],
+      "object": "blue notebook",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.7,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "reach and grasp blue notebook"
+    },
+    {
+      "start_s": 24.0,
+      "end_s": 27.0,
+      "arm": "right",
+      "action": [
+        "insert"
+      ],
+      "object": "blue notebook",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box standing upright",
+      "contribution": "advancing",
+      "progress": 0.8,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place into box blue notebook"
+    },
+    {
+      "start_s": 27.0,
+      "end_s": 30.0,
+      "arm": "right",
+      "action": [
+        "arrange"
+      ],
+      "object": "blue notebook",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box",
+      "contribution": "advancing",
+      "progress": 0.85,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "notes": "ensuring it stays upright",
+      "text": "adjust blue notebook"
+    },
+    {
+      "start_s": 30.0,
+      "end_s": 33.0,
+      "arm": "right",
+      "action": [
+        "grasp"
+      ],
+      "object": "pink pig plush toy",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.9,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "reach and grasp pink pig plush toy"
+    },
+    {
+      "start_s": 33.0,
+      "end_s": 36.0,
+      "arm": "right",
+      "action": [
+        "insert"
+      ],
+      "object": "pink pig plush toy",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box on top of items",
+      "contribution": "advancing",
+      "progress": 1.0,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place into box pink pig plush toy"
+    },
+    {
+      "start_s": 36.0,
+      "end_s": 39.0,
+      "arm": "both",
+      "action": [
+        "arrange"
+      ],
+      "object": "pink pig plush toy",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box",
+      "contribution": "advancing",
+      "progress": 1.0,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "notes": "settling it into place",
+      "text": "arrange plush toy"
+    },
+    {
+      "start_s": 39.0,
+      "end_s": 42.0,
+      "arm": "right",
+      "action": [
+        "approach"
+      ],
+      "object": "red pouch",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.1,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "notes": "new sub-task: adding pouch",
+      "text": "reach for red pouch"
+    },
+    {
+      "start_s": 42.0,
+      "end_s": 45.0,
+      "arm": "right",
+      "action": [
+        "grasp"
+      ],
+      "object": "red pouch",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.2,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "grasp red pouch"
+    },
+    {
+      "start_s": 45.0,
+      "end_s": 48.0,
+      "arm": "right",
+      "action": [
+        "insert"
+      ],
+      "object": "red pouch",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box next to plush",
+      "contribution": "advancing",
+      "progress": 0.3,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place into box red pouch"
+    },
+    {
+      "start_s": 48.0,
+      "end_s": 51.0,
+      "arm": "right",
+      "action": [
+        "arrange"
+      ],
+      "object": "red pouch",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box",
+      "contribution": "advancing",
+      "progress": 0.35,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "notes": "tucking it in",
+      "text": "adjust red pouch"
+    },
+    {
+      "start_s": 51.0,
+      "end_s": 54.0,
+      "arm": "right",
+      "action": [
+        "approach"
+      ],
+      "object": "white rolled paper",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.4,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "reach for white rolled paper"
+    },
+    {
+      "start_s": 54.0,
+      "end_s": 57.0,
+      "arm": "right",
+      "action": [
+        "grasp"
+      ],
+      "object": "white rolled paper",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.5,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "grasp white rolled paper"
+    },
+    {
+      "start_s": 57.0,
+      "end_s": 60.0,
+      "arm": "right",
+      "action": [
+        "insert"
+      ],
+      "object": "white rolled paper",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box horizontally",
+      "contribution": "advancing",
+      "progress": 0.6,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place into box white rolled paper"
+    },
+    {
+      "start_s": 60.0,
+      "end_s": 63.0,
+      "arm": "right",
+      "action": [
+        "align"
+      ],
+      "object": "white rolled paper",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box",
+      "contribution": "advancing",
+      "progress": 0.65,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "notes": "aligning with box edge",
+      "text": "adjust rolled paper"
+    },
+    {
+      "start_s": 63.0,
+      "end_s": 66.0,
+      "arm": "right",
+      "action": [
+        "approach"
+      ],
+      "object": "small black object",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.7,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "reach for small black object"
+    },
+    {
+      "start_s": 66.0,
+      "end_s": 69.0,
+      "arm": "right",
+      "action": [
+        "grasp"
+      ],
+      "object": "small black object",
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "advancing",
+      "progress": 0.75,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "grasp small black object"
+    },
+    {
+      "start_s": 69.0,
+      "end_s": 72.0,
+      "arm": "right",
+      "action": [
+        "insert"
+      ],
+      "object": "small black object",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box near front",
+      "contribution": "advancing",
+      "progress": 0.8,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place into box small black object"
+    },
+    {
+      "start_s": 72.0,
+      "end_s": 75.0,
+      "arm": "right",
+      "action": [
+        "arrange"
+      ],
+      "object": "multiple items",
+      "destination": "wooden storage box",
+      "spatial_relation": "inside box",
+      "contribution": "advancing",
+      "progress": 0.85,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "notes": "final arrangement",
+      "text": "adjust items in box multiple items"
+    },
+    {
+      "start_s": 75.0,
+      "end_s": 78.0,
+      "arm": "both",
+      "action": [
+        "lift",
+        "move"
+      ],
+      "object": "wooden storage box",
+      "destination": "shelf area",
+      "spatial_relation": "onto shelf",
+      "contribution": "advancing",
+      "progress": 0.9,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "lift and move box"
+    },
+    {
+      "start_s": 78.0,
+      "end_s": 81.0,
+      "arm": "both",
+      "action": [
+        "lower"
+      ],
+      "object": "wooden storage box",
+      "destination": "shelf",
+      "spatial_relation": "on shelf surface",
+      "contribution": "advancing",
+      "progress": 0.95,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "place box on shelf wooden storage box"
+    },
+    {
+      "start_s": 81.0,
+      "end_s": 84.0,
+      "arm": "right",
+      "action": [
+        "release"
+      ],
+      "object": "wooden storage box",
+      "destination": "shelf",
+      "spatial_relation": "on shelf",
+      "contribution": "advancing",
+      "progress": 1.0,
+      "hands_visible": true,
+      "hands_wearing": "bare",
+      "text": "release box"
+    },
+    {
+      "start_s": 84.0,
+      "end_s": 168.13,
+      "arm": null,
+      "action": [],
+      "object": null,
+      "destination": null,
+      "spatial_relation": null,
+      "contribution": "idle",
+      "progress": 1.0,
+      "hands_visible": false,
+      "hands_wearing": null,
+      "notes": "hands out of frame or not interacting",
+      "text": "idle / no hand activity"
+    }
+  ],
+  "task_description": "The person packs various items including a calculator, books, a plush toy, a pouch, and rolled paper into a wooden storage box, arranges them neatly, and then places the filled box onto a nearby shelf.",
+  "key_events": [
+    {
+      "t_s": 3.0,
+      "label": "box positioned on table",
+      "kind": "subgoal_complete",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 12.0,
+      "label": "calculator placed in box",
+      "kind": "contact",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 18.0,
+      "label": "orange book placed in box",
+      "kind": "contact",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 27.0,
+      "label": "blue notebook placed upright in box",
+      "kind": "contact",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 36.0,
+      "label": "pink plush toy placed in box",
+      "kind": "contact",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 48.0,
+      "label": "red pouch placed in box",
+      "kind": "contact",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 60.0,
+      "label": "rolled paper placed in box",
+      "kind": "contact",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 72.0,
+      "label": "small black object placed in box",
+      "kind": "contact",
+      "outcome": "success",
+      "note": null
+    },
+    {
+      "t_s": 81.0,
+      "label": "box placed on shelf",
+      "kind": "subgoal_complete",
+      "outcome": "success",
+      "note": null
+    }
+  ],
+  "state_changes": [
+    {
+      "t_s": 3.0,
+      "object": "wooden storage box",
+      "from": "held in air",
+      "to": "resting on table"
+    },
+    {
+      "t_s": 12.0,
+      "object": "white calculator",
+      "from": "on table",
+      "to": "inside wooden box"
+    },
+    {
+      "t_s": 18.0,
+      "object": "orange book",
+      "from": "on table",
+      "to": "inside wooden box"
+    },
+    {
+      "t_s": 27.0,
+      "object": "blue notebook",
+      "from": "on table",
+      "to": "inside wooden box upright"
+    },
+    {
+      "t_s": 36.0,
+      "object": "pink pig plush toy",
+      "from": "on table",
+      "to": "inside wooden box"
+    },
+    {
+      "t_s": 48.0,
+      "object": "red pouch",
+      "from": "on table",
+      "to": "inside wooden box"
+    },
+    {
+      "t_s": 60.0,
+      "object": "white rolled paper",
+      "from": "on table",
+      "to": "inside wooden box"
+    },
+    {
+      "t_s": 72.0,
+      "object": "small black object",
+      "from": "on table",
+      "to": "inside wooden box"
+    },
+    {
+      "t_s": 81.0,
+      "object": "wooden storage box",
+      "from": "on table",
+      "to": "on shelf"
+    }
+  ],
+  "tasks": [
+    {
+      "start_s": 0.0,
+      "end_s": 84.0,
+      "task": "pack items into wooden storage box and place on shelf",
+      "objects": [
+        "wooden storage box",
+        "white calculator",
+        "orange book",
+        "blue notebook",
+        "pink pig plush toy",
+        "red pouch",
+        "white rolled paper",
+        "small black object"
+      ],
+      "outcome": "success",
+      "success_predicate": "all items are inside the box and the box is placed securely on the shelf",
+      "completed_at_s": 81.0,
+      "note": null
+    }
+  ],
+  "scene_graph": [
+    {
+      "t_s": 0.0,
+      "relations": [
+        "wooden storage box on patterned mat",
+        "pink pig plush toy on table",
+        "blue notebook on table"
+      ]
+    },
+    {
+      "t_s": 12.0,
+      "relations": [
+        "white calculator inside wooden storage box",
+        "blue notebook inside wooden storage box"
+      ]
+    },
+    {
+      "t_s": 36.0,
+      "relations": [
+        "pink pig plush toy inside wooden storage box",
+        "orange book inside wooden storage box"
+      ]
+    },
+    {
+      "t_s": 60.0,
+      "relations": [
+        "white rolled paper inside wooden storage box",
+        "red pouch inside wooden storage box"
+      ]
+    },
+    {
+      "t_s": 81.0,
+      "relations": [
+        "wooden storage box on shelf",
+        "all items inside wooden storage box"
+      ]
+    }
+  ],
+  "recovery": [],
+  "instruction_variants": [
+    "Pack the desk items into the wooden box and put it on the shelf",
+    "Organize the toys and stationery into the storage box and store it away"
+  ],
+  "data_issues": [],
+  "viewpoint": "first_person",
+  "performance_review": "The work was done efficiently with no drops or rework; items were placed deliberately and arranged neatly without hesitation.",
+  "task_name": "pack storage box",
+  "common_task_name": "pack_task",
+  "scene_classification": {
+    "category": "household",
+    "area": "storage_room",
+    "original_description": "A cluttered indoor workspace with a table covered in a grey patterned mat, surrounded by shelves and various household items."
+  },
+  "actions": {
+    "vocabulary": [
+      "grasp",
+      "lift",
+      "align",
+      "insert",
+      "arrange",
+      "approach",
+      "move",
+      "lower",
+      "release"
+    ]
+  }
+}

@@ -1,4 +1,4 @@
-"""Convert a Zhiyujishi recording or batch to MF LeRobot v3.1 with rectified stereo."""
+"""Convert a Zhiyujishi recording or batch to HumanCOIN with rectified stereo."""
 
 import argparse
 import base64
@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from format_convert.field_naming import HAND_FEATURES, HAND_LANDMARK_NAMES, MOTION_FEATURES, image_feature
+from format_convert.field_naming import HAND_LANDMARK_NAMES, MOTION_FEATURES, image_feature
 from format_convert.jianzhi.convert_jianzhi_mcap import DynamicProtobufDecoder
 
 layout_spec = importlib.util.spec_from_file_location("zhiyujishi_layout", ROOT / "src/mf_lerobot/utils.py")
@@ -46,6 +46,7 @@ CAMERA_INFO = {f"/ab/cam_{index}/rgb/camera_info": side for index, side in enume
 LEFT_IMAGE_TOPIC = "/ab/cam_0/rgb/compressed"
 HANDS = {f"/ab/pose/{side.title()}_Hand": side for side in ("left", "right")}
 HANDS_2D = {f"{topic}_2D": side for topic, side in HANDS.items()}
+RAW_HAND_POINTS = {side: f"observation.raw_hand_{side}_points" for side in HANDS.values()}
 IMU = "/decxin/imu"
 HEAD_POSE = "/ab/slam/pose"
 
@@ -111,13 +112,13 @@ def read_recording(path):
                     samples.append(dict(timestamp_ns=time_ns, camera_info=info))
             elif topic in HANDS:
                 side = HANDS[topic]
-                add(HAND_FEATURES[f"{side}_points"],
+                add(RAW_HAND_POINTS[side],
                     [v for pose in value.poses for v in vector(pose.position, "xyz")],
                     [f"{joint}_{axis}" for joint in HAND_LANDMARK_NAMES for axis in "xyz"],
                     joint_order=HAND_LANDMARK_NAMES)
             elif topic in HANDS_2D:
                 side = HANDS_2D[topic]
-                add(HAND_FEATURES[f"{side}_points"] + "_2d", value.keypoints_uv.tolist(),
+                add(RAW_HAND_POINTS[side] + "_2d", value.keypoints_uv.tolist(),
                     [f"{joint}_{axis}" for joint in HAND_LANDMARK_NAMES for axis in ("u", "v")],
                     image_topic=value.image_topic, image_width=int(value.image_width), image_height=int(value.image_height))
             elif topic == IMU:
@@ -297,8 +298,7 @@ def write_numeric_features(stage, recording, params, left_camera, origin):
     streams = recording["streams"]
     if not all(MOTION_FEATURES[name] in streams for name in ("imu", "head_pose")):
         raise ValueError("Expected both source IMU and SLAM pose streams")
-    for side in ("left", "right"):
-        key = HAND_FEATURES[f"{side}_points"]
+    for side, key in RAW_HAND_POINTS.items():
         raw_2d = key + "_2d"
         if key not in streams or raw_2d not in streams:
             raise ValueError(f"Expected source 3D and 2D points for the {side} hand")
@@ -515,7 +515,8 @@ def convert(source, output, *, ffmpeg="ffmpeg", fps=30., task=None, translation_
                                     index=indices, task_index=zeros)), stage / layout.DEFAULT_INDEX_PATH.format(**EPISODE))
         info = layout.create_empty_dataset_info(fps, {**recording["features"], **layout.DEFAULT_FEATURES},
                                                 master_feature=LEFT_RECTIFIED, robot_type="human_ego")
-        info.update(total_episodes=1, total_frames=len(times), total_tasks=1, total_videos=2, splits={"train": "0:1"})
+        info.update(codebase_version="v2.1", total_episodes=1, total_frames=len(times), total_tasks=1,
+                    total_videos=2, splits={"train": "0:1"})
         write_json(stage / "meta/info.json", info)
         for key, row in (("episodes", episode), ("tasks", dict(task_index=0, task=task)),
                          ("episodes_stats", dict(episode_index=0, stats=stats))):

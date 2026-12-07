@@ -9,7 +9,7 @@
   --ffmpeg /opt/ego/bin/ffmpeg
 ```
 
-批次目录下每条录制包含 `data.mcap` 和 `annotation.json`，输出为 `--output-dir` 下的同名 MF LeRobot v3.1 数据集。`--source` 也可直接指向一条录制或其 `data.mcap`，此时 `--output-dir` 为该条数据集的最终路径。已有数据集会拒绝覆盖。批次中某条失败后继续处理其他录制，最终返回非零状态。
+批次目录下每条录制包含 `data.mcap` 和 `annotation.json`，输出为 `--output-dir` 下的同名 HumanCOIN 多频数据集。`meta/info.json` 的 `codebase_version` 沿用京东发布约定，填写 `v2.1`。`--source` 也可直接指向一条录制或其 `data.mcap`，此时 `--output-dir` 为该条数据集的最终路径。已有数据集会拒绝覆盖。批次中某条失败后继续处理其他录制，最终返回非零状态。
 
 `--ffmpeg` 指定支持 `libx264` 的编码器，默认从 `PATH` 查找 `ffmpeg`。Python 依赖见 `requirements.txt`。`--task` 可覆盖任务名，`--fps` 默认为 30，仅指定 MP4 播放帧率。采集时间相对于左目首帧写入 Parquet。
 
@@ -17,7 +17,7 @@
 
 `calibrations/rectify_params.yaml` 保存 `R1/R2/P1/P2/Q`、裁切区域和输出分辨率。`calibrations/dataset_manifest.json` 保存左右目校正内参 `fx/fy/cx/cy`、以米为单位的基线、源外参方向、视频路径及字段名。`calibrations/source_camera_calibration.json` 保存 MCAP 原始标定附件。
 
-双手 3D 点在校正前通过源左图的 2D 点验证坐标约定。`observation.hand_left_points` 和 `observation.hand_right_points` 均使用矫正左目坐标，2D 点可用 `P1` 得到。保留 IMU 和源 SLAM 位姿的原始采样时间与坐标系。
+双手 3D 点在校正前通过源左图的 2D 点验证坐标约定。`observation.raw_hand_left_points` 和 `observation.raw_hand_right_points` 的 `raw_` 标识供应商手点，两者均使用矫正左目坐标，2D 点可用 `P1` 得到。保留 IMU 和源 SLAM 位姿的原始采样时间与坐标系。
 
 与京东的文件布局一致，供应商标注整理后写入 `annotation/raw_episode_000000_structured.json`。文件保留有效片段的动作描述、物品名、手别和原始动作词，并记录源 `annotation.json` 的路径和 SHA256。完整原文件保存在源录制目录。有效时间区间与视频时间范围取交集。任务描述来自源标注或 `--task`，缺失时留空，同时写入 `meta/tasks.jsonl` 和 `meta/episodes.jsonl`。
 
