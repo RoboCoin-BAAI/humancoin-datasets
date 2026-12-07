@@ -96,7 +96,20 @@ def parse_args(argv=None):
                     help='已有 eye_gaze_predict.parquet 时重算')
     ap.add_argument('--dry-run', action='store_true',
                     help='只统计任务和进程计划，不加载模型、不写结果')
+    ap.add_argument('--sessions-file', help='JSON list of selected absolute session paths')
     args = ap.parse_args(argv)
+    args.sessions = None
+    if args.sessions_file:
+        try:
+            with open(args.sessions_file, encoding='utf-8') as stream:
+                selected = json.load(stream)
+            if not isinstance(selected, list) or any(
+                not isinstance(path, str) or not os.path.isabs(path) for path in selected
+            ):
+                raise ValueError('Expected a JSON list of absolute session paths')
+            args.sessions = {os.path.realpath(path) for path in selected}
+        except (OSError, ValueError) as exc:
+            ap.error(str(exc))
     if args.gpus is not None and args.gpus <= 0:
         ap.error('--gpus 必须是正整数')
     if args.gpu_ids and args.gpus is not None:
@@ -164,7 +177,7 @@ def find_videos(session_dir: str) -> list[tuple[str, str, str, int, str]]:
     return list(iter_episode_videos(session_dir))
 
 
-def discover_batch(root: str, batch: str):
+def discover_batch(root: str, batch: str, sessions=None):
     """返回 (episodes, skipped, status_not_done)。
 
     有矫正视频就纳入。status 不是 done 但仍有视频的数量单独返回，
@@ -181,6 +194,8 @@ def discover_batch(root: str, batch: str):
     except OSError as e:
         raise SystemExit(f'无法读取 {batch_dir}: {e}') from e
     for session in names:
+        if sessions is not None and os.path.realpath(os.path.join(batch_dir, session)) not in sessions:
+            continue
         if not is_dataset(os.path.join(batch_dir, session)):
             continue
         session_dir = os.path.join(batch_dir, session)
@@ -992,7 +1007,7 @@ def main(argv=None) -> int:
     if args.dry_run:
         total_pending = 0
         for batch in batches:
-            episodes, skipped, status_not_done = discover_batch(root, batch)
+            episodes, skipped, status_not_done = discover_batch(root, batch, args.sessions)
             pending = mark_existing(episodes, args.overwrite)
             print_discovery(batch, episodes, pending, skipped, status_not_done)
             total_pending += len(pending)
@@ -1019,7 +1034,7 @@ def main(argv=None) -> int:
         grouped = {}
         pending = []
         for batch in batches:
-            episodes, skipped, status_not_done = discover_batch(root, batch)
+            episodes, skipped, status_not_done = discover_batch(root, batch, args.sessions)
             todo = mark_existing(episodes, args.overwrite)
             grouped[batch] = {
                 'episodes': episodes,
