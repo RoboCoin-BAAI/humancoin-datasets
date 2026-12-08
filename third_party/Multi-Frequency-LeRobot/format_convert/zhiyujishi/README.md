@@ -40,7 +40,7 @@
 
 ## 批次流水线
 
-从仓库根目录预览本地清单。默认读取 `~/data/zhiyujishi/batches/batch_0000001.csv`，也可显式传入 `--batch-csv`，或使用 `--start-batch` 和 `--end-batch` 处理包含首尾的连续批次。
+批次流水线默认在 `~/data/zhiyujishi/batches/` 查找清单，`--csv-root` 可指定其他缓存目录。正式运行时，缺失的清单会从 `ks3://baai-eai-pwm/archebase_1000/batch_csv/` 下载，校验后存入缓存目录。可用 `--batch-csv` 指定已有的本地清单，或使用 `--start-batch` 和 `--end-batch` 处理包含首尾的连续批次。下面的 `--dry-run` 只读取本地清单。
 
 ```bash
 .venv/bin/python scripts/zhiyujishi/pipeline.py --batch-id 1 --keep-local --dry-run

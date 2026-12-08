@@ -10,6 +10,46 @@ from humancoin_datasets.upload_data.base.cleanup import file_sizes
 from humancoin_datasets.download_data.downloader import RECEIPT
 
 
+def test_missing_batch_csv_fetches_and_caches_only_verified_lists(tmp_path, monkeypatch):
+    csv_root = tmp_path / "batches"
+    batch = "batch_0000001"
+    source = pipeline.SOURCE + "sample/186460/"
+    valid = f"目标路径\n{source}\n".encode()
+    uri = f"{pipeline.SOURCE}batch_csv/"
+    copies, processed = [], []
+
+    class Client:
+        def copy(self, source, target):
+            copies.append(source)
+            content = valid if not source.endswith("0000002.csv") else b"invalid CSV"
+            Path(target).write_bytes(content)
+
+        def objects(self, source):
+            size = len(valid) if source.endswith("0000001.csv") else len(b"invalid CSV")
+            return [{"uri": source, "size": size}]
+
+    def run_batch(batch, recordings, args, client):
+        assert recordings == [(source, "186460")]
+        processed.append(batch)
+        return True
+
+    monkeypatch.setattr(pipeline, "KS3", lambda *args: Client())
+    monkeypatch.setattr(pipeline, "run_batch", run_batch)
+    args = ["--csv-root", str(csv_root)]
+    one = [*args, "--batch-id", "1"]
+    assert pipeline.main([*one, "--dry-run"]) == 1
+    assert pipeline.main([*one, "--batch-csv", str(tmp_path / "explicit.csv")]) == 1
+    assert not copies and not csv_root.exists()
+
+    assert pipeline.main([*args, "--start-batch", "1", "--end-batch", "3"]) == 1
+    assert copies == [f"{uri}batch_{i:07d}.csv" for i in (1, 2, 3)]
+    cached, = csv_root.iterdir()
+    assert cached.name == f"{batch}.csv" and cached.read_bytes() == valid
+    assert processed == [batch]
+    assert pipeline.main(one) == 0
+    assert len(copies) == 3 and processed == [batch, batch]
+
+
 def test_workers_process_two_recordings_concurrently(tmp_path, monkeypatch):
     csv_path = tmp_path / "batch_0000001.csv"
     sources = [pipeline.SOURCE + f"sample/{name}/" for name in ("186460", "186461")]

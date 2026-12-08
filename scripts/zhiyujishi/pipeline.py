@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 REPO = Path(__file__).resolve().parents[2]
 if __package__ in (None, ""):
@@ -38,6 +39,30 @@ def batch_sources(csv_path):
     for source, name in recordings:
         if not source.startswith(SOURCE) or not name.isascii() or not name.isdecimal():
             raise ValueError(f"Expected a Zhiyujishi recording under {SOURCE}: {source}")
+    return recordings
+
+
+def load_batch_sources(csv_path, client):
+    try:
+        return batch_sources(csv_path)
+    except FileNotFoundError:
+        if client is None:
+            raise
+
+    uri = f"{SOURCE}batch_csv/{csv_path.name}"
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Fetching batch CSV: {uri}", flush=True)
+    with TemporaryDirectory(dir=csv_path.parent) as temporary:
+        downloaded = Path(temporary) / csv_path.name
+        client.copy(uri, str(downloaded))
+        sizes = [item["size"] for item in client.objects(uri) if item["uri"] == uri]
+        if sizes != [downloaded.stat().st_size]:
+            raise ValueError(f"KS3 batch CSV size verification failed: {uri}")
+        recordings = batch_sources(downloaded)
+        try:
+            csv_path.hardlink_to(downloaded)
+        except FileExistsError:
+            return batch_sources(csv_path)
     return recordings
 
 
@@ -187,7 +212,8 @@ def main(argv=None):
     parser.add_argument("--start-batch", type=int)
     parser.add_argument("--end-batch", type=int)
     parser.add_argument("--batch-csv", type=Path, help="Local CSV for a single batch")
-    parser.add_argument("--csv-root", type=Path, default=Path.home() / "data/zhiyujishi/batches")
+    parser.add_argument("--csv-root", type=Path, default=Path.home() / "data/zhiyujishi/batches",
+                        help="Cache for batch CSVs downloaded from KS3 during real runs")
     parser.add_argument("--raw-root", type=Path, default=Path.home() / "data/zhiyujishi")
     parser.add_argument("--output-root", type=Path, default=Path.home() / "data/zhiyujishi_humancoin")
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data/zhiyujishi_pipeline")
@@ -240,7 +266,7 @@ def main(argv=None):
     for batch in batches:
         csv_path = (args.batch_csv or args.csv_root / f"{batch}.csv").expanduser()
         try:
-            recordings = batch_sources(csv_path)
+            recordings = load_batch_sources(csv_path, None if args.batch_csv else client)
             print(f"{batch}: {len(recordings)} recordings from {csv_path}", flush=True)
             if args.dry_run:
                 for source, name in recordings:
