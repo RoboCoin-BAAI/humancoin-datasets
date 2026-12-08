@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# ks3util resume state; local download progress only
+.ks3util_checkpoint/
