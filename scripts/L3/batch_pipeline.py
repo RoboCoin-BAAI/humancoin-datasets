@@ -32,6 +32,16 @@ def run(label, program, *arguments):
     return code
 
 
+def run_stage(stage, session, program, options):
+    label = f'{session.name}/{stage}'
+    arguments = ('--source', session, '--workers', 1, *options)
+    code = run(label, program, *arguments)
+    if stage == 'review' and code == 1:
+        print(f'[{label}] Retry 1/1', flush=True)
+        code = run(label, program, *arguments)
+    return code
+
+
 def stage_commands(args):
     review_options = ('--jobs', '1', '--no-board', '--model', args.model,
                       '--structured-model', args.structured_model or args.model,
@@ -85,9 +95,7 @@ def process_batches(args, batches):
         def submit(stage, batch_data, name):
             batch = batch_data[0]
             program, options = commands[stage]
-            future = pools[stage].submit(
-                run, f'{name}/{stage}', program, '--source', batch / name, '--workers', 1, *options
-            )
+            future = pools[stage].submit(run_stage, stage, batch / name, program, options)
             pending[future] = (stage, batch_data, name)
 
         while pending:
