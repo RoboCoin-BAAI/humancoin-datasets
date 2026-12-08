@@ -33,8 +33,9 @@ def main(argv=None):
     p.add_argument("--cpu-threads", type=int, default=2, help="CPU and decode threads per GPU worker")
     p.add_argument("--depth-format", choices=("files", "hevc12"), default="hevc12")
     p.add_argument("--ffmpeg", default="ffmpeg")
-    p.add_argument("--hevc12-preset", default="slow")
+    p.add_argument("--hevc12-preset", default="medium")
     p.add_argument("--encode-threads", type=int, default=2)
+    p.add_argument("--encode-frame-threads", type=int, default=1, help="Concurrent x265 frames")
     p.add_argument("--save-vis", action=argparse.BooleanOptionalAction, default=False,
                    help="Enable preview video explicitly (default: disabled); overrides YAML")
     p.add_argument("--preview-every-n-frames", type=int, default=None)
@@ -45,12 +46,20 @@ def main(argv=None):
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--sessions-file", type=Path, help="JSON list of selected session paths")
     p.add_argument("--valid-iters", type=int, default=None, help="Inference iterations; overrides YAML")
+    p.add_argument("--scale", type=float, default=None, help="Inference image scale in (0, 1]; overrides YAML")
+    p.add_argument("--output-scale", type=float, default=1.0, help="Saved depth size relative to source video")
     args = p.parse_args(argv)
+    if not math.isfinite(args.output_scale) or not 0 < args.output_scale <= 1:
+        p.error("output-scale must be in (0, 1]")
+    if args.engine == "legacy" and args.output_scale != 1:
+        p.error("Reduced output size requires throughput engine")
+    if args.scale is not None and (not math.isfinite(args.scale) or not 0 < args.scale <= 1):
+        p.error("scale must be finite and in (0, 1]")
     if args.valid_iters is not None and args.valid_iters < 1:
         p.error("valid-iters must be positive")
     if args.start < 0 or (args.num_frames != "auto" and (not args.num_frames.isdigit() or int(args.num_frames) < 1)):
         p.error("start must be nonnegative; num-frames must be auto or a positive integer")
-    if min(args.prefetch, args.write_queue, args.cpu_threads, args.encode_threads, args.batch_size) < 1:
+    if min(args.prefetch, args.write_queue, args.cpu_threads, args.encode_threads, args.encode_frame_threads, args.batch_size) < 1:
         p.error("prefetch, write-queue and cpu-threads must be positive")
     if args.preview_every_n_frames is not None and args.preview_every_n_frames < 1:
         p.error("preview-every-n-frames must be positive")
@@ -73,7 +82,7 @@ def main(argv=None):
             p.error("Worker expects exactly one dataset")
         print(json.dumps(run_session(sessions[0], config=args.config, model_root=args.model_root,
               ckpt=args.ckpt, start=args.start, num_frames=args.num_frames,
-              save_vis=args.save_vis, valid_iters=args.valid_iters, preview_every_n_frames=args.preview_every_n_frames)), flush=True)
+              save_vis=args.save_vis, valid_iters=args.valid_iters, scale=args.scale, preview_every_n_frames=args.preview_every_n_frames)), flush=True)
         return 0
     if args.dry_run:
         failed = 0
@@ -100,8 +109,8 @@ def main(argv=None):
             ckpt=str(args.ckpt.resolve()) if args.ckpt else None, num_frames=args.num_frames, start=args.start,
             prefetch=args.prefetch, write_queue=args.write_queue, cpu_threads=args.cpu_threads,
             depth_format=args.depth_format, ffmpeg=args.ffmpeg, hevc12_preset=args.hevc12_preset,
-            encode_threads=args.encode_threads, save_vis=args.save_vis,
-            valid_iters=args.valid_iters, preview_every_n_frames=args.preview_every_n_frames,
+            output_scale=args.output_scale, encode_threads=args.encode_threads, encode_frame_threads=args.encode_frame_threads, save_vis=args.save_vis,
+            valid_iters=args.valid_iters, scale=args.scale, preview_every_n_frames=args.preview_every_n_frames,
             vis_min_depth=args.vis_min_depth, vis_max_depth=args.vis_max_depth, vis_mode=args.vis_mode,
             right_frame_offset=args.right_frame_offset)
         reports = run_jobs(jobs, devices, options)
@@ -122,6 +131,8 @@ def main(argv=None):
                     command.extend([flag, str(value.resolve())])
             if args.save_vis is not None:
                 command.append("--save-vis" if args.save_vis else "--no-save-vis")
+            if args.scale is not None:
+                command.extend(["--scale", str(args.scale)])
             if args.valid_iters is not None:
                 command.extend(["--valid-iters", str(args.valid_iters)])
             if args.preview_every_n_frames is not None:

@@ -59,7 +59,11 @@ def identity(video, timestamps):
 def vio_succeeded(session, episode):
     """Use the current published pose's report, including selected ZUPT runs."""
     try:
-        provenance = json.loads((episode / 'relative_head_pose_provenance.json').read_text(encoding='utf-8'))
+        info = json.loads((session / 'meta/info.json').read_text(encoding='utf-8'))
+        provenance = info.get('features', {}).get('observation.relative_head_pose', {}).get(
+            'provenance_by_episode', {}).get(episode.relative_to(session).as_posix())
+        if provenance is None:
+            provenance = json.loads((episode / 'relative_head_pose_provenance.json').read_text(encoding='utf-8'))
         report_path = (session / provenance['report']).resolve()
         if not report_path.is_relative_to(session) or not provenance.get('published_to_lerobot'):
             return False

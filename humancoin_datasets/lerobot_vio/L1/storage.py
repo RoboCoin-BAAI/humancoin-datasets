@@ -63,8 +63,11 @@ def stage_features(plan, data, staging, quality):
                    invalid_value='NaN', reference='per-episode first valid left camera pose' if camera_pose else 'per-episode first valid IMU pose')
     for key, spec in [(feature_key, feature), (status_key, dict(dtype='int64', shape=[1], names=['status'], fps=info['fps'], status_codes=codes))]:
         existing = info['features'].get(key)
-        if existing is not None and existing != spec:
+        definition = {k: v for k, v in existing.items() if k != 'provenance_by_episode'} if existing is not None else None
+        if definition is not None and definition != spec:
             raise ValueError(f'Existing feature has a different definition: {key}')
+        if existing is not None and 'provenance_by_episode' in existing:
+            spec = dict(spec, provenance_by_episode=existing['provenance_by_episode'])
         info['features'][key] = spec
     (staging / 'meta').mkdir(exist_ok=True)
     (staging / 'meta/info.json').write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding='utf-8')

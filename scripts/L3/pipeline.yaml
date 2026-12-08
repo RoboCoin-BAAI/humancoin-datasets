@@ -58,8 +58,6 @@ stages:
     - '1'
     - --ffprobe
     - '{ffprobe}'
-    - --calibration-root
-    - '{output_root}'
     inputs:
     - videos/chunk-*/observation.images.head*/*
     - data/chunk-*/episode_*/observation.images.head*.parquet
