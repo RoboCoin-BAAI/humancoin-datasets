@@ -86,7 +86,8 @@ python third_party/argus/review/base/run.py \
   --output "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149/annotation/episode_000000_structured.json" \
   --model qwen3.7-plus \
   --sample-fps 1 \
-  --cap 0
+  --cap 0 \
+  --retry-once 
 
 # 人脸打码。--device 可选 cpu 或 cuda；校验通过后替换 episode_000000.mp4，状态目录不要放进数据目录
 # CPU
@@ -114,10 +115,11 @@ python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
 # 单批流水线：下载、转化、加载检查、标注、上传。当前不含人脸打码。标注 --sample-fps 为 1
 python scripts/gigaai/pipeline.py \
   --batch-id 2 --delete-local \
-  --sample-fps 1
+  --sample-fps 1 \
+  --retry-once
 
 # 后台按批运行。run_background.sh 里写死了 /opt/ego/bin/python，这台机器用当前 ego 环境直接启动
 mkdir -p "$HOME/logs/gigaai"
 nohup python -u scripts/gigaai/run_batches.py \
-  --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local \
+  --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local --retry-once \
   > "$HOME/logs/gigaai/pipeline.log" 2>&1 &

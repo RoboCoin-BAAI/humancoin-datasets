@@ -94,7 +94,8 @@ bash scripts/shutu/run_background.sh \
   --output "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149/annotation/episode_000000_structured.json" \
   --model qwen3.7-plus \
   --sample-fps 1 \
-  --cap 0
+  --cap 0  \
+  --retry-once 
 
 # 人脸打码。--device 可选 cpu 或 cuda。--clip 必须是片段目录，不能写成 batch_0000001
 # 校验通过后替换左右目 episode_000000.mp4。下沿没有稳定人脸区域时不替换，该目报错退出
@@ -126,10 +127,11 @@ CUDA_VISIBLE_DEVICES=0 /opt/ego/bin/python -m humancoin_datasets.video_privacy_b
   --batch-id 1 --delete-local \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg \
-  --sample-fps 1
+  --sample-fps 1 \
+  --retry-once
 
 # 后台按批运行。本地已有 batch_0000001.csv 到 batch_0000504.csv
 bash scripts/gigaai/run_background.sh \
-  --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local \
+  --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local --retry-once \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg

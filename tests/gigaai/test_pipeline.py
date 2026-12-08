@@ -53,13 +53,33 @@ def test_annotation_samples_one_frame_per_second(tmp_path, monkeypatch):
     converted = tmp_path / "converted"
     converted.mkdir()
     args = Namespace(python="python", model="qwen3.7-plus", sample_fps=1.0,
-                     ffprobe="ffprobe", ffmpeg="ffmpeg")
+                     ffprobe="ffprobe", ffmpeg="ffmpeg", retry_once=False)
     try:
         module.run_logged_stage("annotate", args, tmp_path / "clip.mcap", converted, io.StringIO())
     except FileNotFoundError:
         pass
     index = captured["args"].index("--sample-fps")
     assert captured["args"][index + 1] == "1"
+    assert "--retry-once" not in captured["args"]
+
+
+def test_annotation_can_retry_once(tmp_path, monkeypatch):
+    module = pipeline_module()
+    captured = {}
+
+    def fake(arguments, stream=None, env=None):
+        captured["args"] = [str(item) for item in arguments]
+
+    monkeypatch.setattr(module, "command", fake)
+    converted = tmp_path / "converted"
+    converted.mkdir()
+    args = Namespace(python="python", model="qwen3.7-plus", sample_fps=1.0,
+                     ffprobe="ffprobe", ffmpeg="ffmpeg", retry_once=True)
+    try:
+        module.run_logged_stage("annotate", args, tmp_path / "clip.mcap", converted, io.StringIO())
+    except FileNotFoundError:
+        pass
+    assert "--retry-once" in captured["args"]
 
 
 def test_pipeline_has_no_blur_stage():

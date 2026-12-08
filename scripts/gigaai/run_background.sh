@@ -9,7 +9,7 @@ log_file="$log_dir/pipeline_$run_id.log"
 pid_file="$log_dir/pipeline_$run_id.pid"
 
 if [ "$#" -eq 0 ]; then
-    echo "Usage: bash scripts/gigaai/run_background.sh --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local"
+    echo "Usage: bash scripts/gigaai/run_background.sh --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local --retry-once"
     exit 1
 fi
 

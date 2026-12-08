@@ -128,10 +128,13 @@ def run_logged_stage(stage, args, raw, converted, stream):
             print(f"REUSE {name}: annotate", file=stream, flush=True)
         else:
             print(f"{name}: annotate", file=stream, flush=True)
-            command([args.python, REPO / "third_party/argus/review/base/run.py",
-                     "--data", converted / LEFT_VIDEO, "--output", annotation,
-                     "--model", args.model, "--sample-fps", format(args.sample_fps, "g"),
-                     "--cap", "0"], stream)
+            annotate = [args.python, REPO / "third_party/argus/review/base/run.py",
+                        "--data", converted / LEFT_VIDEO, "--output", annotation,
+                        "--model", args.model, "--sample-fps", format(args.sample_fps, "g"),
+                        "--cap", "0"]
+            if args.retry_once:
+                annotate.append("--retry-once")
+            command(annotate, stream)
         sync_task(converted)
         return None
     raise ValueError(f"No logged command for {stage}")
@@ -143,7 +146,8 @@ def process_clip(uri, args, client, report):
     converted = args.output_root / args.batch_id / clip
     record_path = report / (clip + ".json")
     identity = dict(source=uri, raw=str(raw), output=str(converted),
-                    destination=args.destination, model=args.model, sample_fps=args.sample_fps)
+                    destination=args.destination, model=args.model, sample_fps=args.sample_fps,
+                    retry_once=bool(args.retry_once))
     identity_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else dict(
         clip=clip, local_name=clip, identity=identity, identity_hash=identity_hash,
@@ -156,6 +160,7 @@ def process_clip(uri, args, client, report):
         # Drop retired blur-in-convert knobs so older records can keep running.
         for key in ("blur_device", "face_weights", "blur_threads", "blur_gpu"):
             previous_identity.pop(key, None)
+        previous_identity.setdefault("retry_once", False)
         if previous_identity != identity:
             raise ValueError(f"Existing pipeline record has different settings: {record_path}")
         record.update(identity=identity, identity_hash=identity_hash, status="pending")
@@ -263,6 +268,8 @@ def main(argv=None):
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
+    parser.add_argument("--retry-once", action="store_true",
+                        help="Pass through to Argus Base: retry a failed paid annotation once")
     parser.add_argument("--workers", type=int, default=1,
                         help="Concurrent clips; stages within each clip remain sequential")
     cleanup = parser.add_mutually_exclusive_group()
