@@ -62,62 +62,30 @@ def test_annotation_samples_one_frame_per_second(tmp_path, monkeypatch):
     assert captured["args"][index + 1] == "1"
 
 
-def test_convert_blurs_before_annotation():
+def test_pipeline_has_no_blur_stage():
     module = pipeline_module()
     assert "blur" not in module.STAGES
-    assert module.STAGES.index("convert") < module.STAGES.index("load")
-    assert module.STAGES.index("load") < module.STAGES.index("annotate")
-    assert module.STAGES.index("annotate") < module.STAGES.index("upload")
+    assert module.STAGES == ("download", "convert", "load", "quality", "annotate", "upload")
 
 
-def test_convert_command_passes_face_weights(tmp_path, monkeypatch):
+def test_convert_command_has_no_face_weights(tmp_path, monkeypatch):
     module = pipeline_module()
     captured = {}
 
     def fake(arguments, stream=None, env=None):
         captured["args"] = [str(item) for item in arguments]
-        captured["env"] = env
 
     monkeypatch.setattr(module, "command", fake)
     converted = tmp_path / "clip"
-    weights = tmp_path / "face.pt"
-    weights.write_bytes(b"x")
-    args = Namespace(python="python", ffprobe="ffprobe", ffmpeg="ffmpeg",
-                     face_weights=weights, blur_device="cuda", blur_threads=2, blur_gpu="0")
+    args = Namespace(python="python", ffprobe="ffprobe", ffmpeg="ffmpeg")
     module.run_logged_stage("convert", args, tmp_path / "clip.mcap", converted, io.StringIO())
-    assert "--face-weights" in captured["args"]
-    assert captured["args"][captured["args"].index("--face-weights") + 1] == str(weights)
-    assert captured["args"][captured["args"].index("--blur-device") + 1] == "cuda"
-    assert captured["env"]["CUDA_VISIBLE_DEVICES"] == "0"
+    assert "--face-weights" not in captured["args"]
+    assert "--blur-device" not in captured["args"]
 
 
-def test_convert_reuse_requires_privacy_mask(tmp_path):
+def test_convert_reuses_info_json(tmp_path):
     module = pipeline_module()
     converted = tmp_path / "clip"
     (converted / "meta").mkdir(parents=True)
     (converted / "meta/info.json").write_text("{}", encoding="utf-8")
-    assert not module.stage_complete("convert", tmp_path / "clip.mcap", converted)
-    (converted / "calibrations").mkdir()
-    (converted / module.PRIVACY_MASK).write_text("{}", encoding="utf-8")
     assert module.stage_complete("convert", tmp_path / "clip.mcap", converted)
-
-
-def test_existing_convert_gets_post_privacy(tmp_path, monkeypatch):
-    module = pipeline_module()
-    converted = tmp_path / "clip"
-    (converted / "meta").mkdir(parents=True)
-    (converted / "meta/info.json").write_text("{}", encoding="utf-8")
-    seen = {}
-
-    def fake_blur(clip, args):
-        seen["clip"] = clip
-        (clip / "calibrations").mkdir(exist_ok=True)
-        (clip / module.PRIVACY_MASK).write_text("{}", encoding="utf-8")
-        return ["completed", "completed"]
-
-    monkeypatch.setattr(module, "blur_clip", fake_blur)
-    args = Namespace(blur_state=tmp_path / "state", face_weights=tmp_path / "face.pt",
-                     blur_device="cpu", blur_threads=1, ffmpeg="ffmpeg", ffprobe="ffprobe")
-    assert module.run_logged_stage("convert", args, tmp_path / "clip.mcap", converted, io.StringIO()) == [
-        "completed", "completed"]
-    assert seen["clip"] == converted

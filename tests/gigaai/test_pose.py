@@ -6,7 +6,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "third_party/Multi-Frequency-LeRobot"))
 
-from format_convert.gigaai.convert_gigaai import calibration_documents, rig_pose_tables
+from format_convert.gigaai.convert_gigaai import (
+    OUTPUT_SIZE, calibration_documents, center_crop_to_size, rig_pose_tables)
+
 
 
 def world(x):
@@ -54,3 +56,21 @@ def test_rig_poses_reject_a_changing_head_extrinsic():
     }
     with pytest.raises(ValueError, match="extrinsic changes"):
         rig_pose_tables(frames, 2)
+
+
+def test_center_crop_pins_a_fixed_output_size():
+    height, width = 1198, 1920
+    maps = [(np.zeros((height, width), np.float32), np.zeros((height, width), np.float32))] * 2
+    params = {
+        "P1": np.array([[400.0, 0, 960.0, 0], [0, 400.0, 599.0, 0], [0, 0, 1, 0]]),
+        "P2": np.array([[400.0, 0, 960.0, -24.0], [0, 400.0, 599.0, 0], [0, 0, 1, 0]]),
+        "Q": np.eye(4, dtype=float),
+    }
+    cropped, updated, size, roi = center_crop_to_size(
+        maps, params, (width, height), (0, 0, width, height), OUTPUT_SIZE)
+    assert size == OUTPUT_SIZE
+    assert cropped[0][0].shape == (OUTPUT_SIZE[1], OUTPUT_SIZE[0])
+    assert roi == (0, 16, 1920, 1182)
+    assert updated["P1"][1, 2] == pytest.approx(599.0 - 16)
+    with pytest.raises(ValueError, match="smaller than fixed output"):
+        center_crop_to_size(maps, params, (width, 1000), (0, 0, width, 1000), OUTPUT_SIZE)

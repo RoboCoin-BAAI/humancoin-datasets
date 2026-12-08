@@ -6,15 +6,12 @@ one mcap under the batch directory. Stages run in order for one clip:
 download, convert, load, quality, annotate, upload.
 
 ``quality`` is recorded as not configured. Convert undistorts both head cameras
-and blurs faces while encoding the rectified ``episode_000000.mp4`` files, so
-the dataset never keeps a clear copy. A fixed border polygon covers the
-operator's partial face on every frame, and YOLO only adds faces outside that
-polygon. Annotation samples the left rectified video at one frame per second.
-Upload groups the clip by area, common task, resolution, the top-level integer
-fps and view count, then removes that clip's local mcap and converted directory
-only after its upload has been size-checked. When the batch finishes, successful
-clips are written to ``final_batch_csv/batch_XXXXXXX.csv`` and uploaded under
-the destination root.
+into rectified ``episode_000000.mp4`` files. Annotation samples the left
+rectified video at one frame per second. Upload groups the clip by area,
+common task, resolution, the top-level integer fps and view count, then
+removes that clip's local mcap and converted directory only after its upload
+has been size-checked. When the batch finishes, successful clips are written
+to ``final_batch_csv/batch_XXXXXXX.csv`` and uploaded under the destination root.
 """
 
 import argparse
@@ -45,7 +42,6 @@ from humancoin_datasets.annotation_tasks import sync_task
 STAGES = ("download", "convert", "load", "quality", "annotate", "upload")
 LEFT_VIDEO = Path("videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4")
 ANNOTATION = Path("annotation/episode_000000_structured.json")
-PRIVACY_MASK = Path("calibrations/privacy_mask.json")
 
 
 def now():
@@ -77,7 +73,7 @@ def stage_complete(stage, raw, converted):
     if stage == "download":
         return raw.is_file() and not raw.is_symlink() and raw.stat().st_size > 0
     if stage == "convert":
-        return (converted / "meta/info.json").is_file() and (converted / PRIVACY_MASK).is_file()
+        return (converted / "meta/info.json").is_file()
     if stage == "annotate":
         return (converted / ANNOTATION).is_file()
     return False
@@ -107,44 +103,18 @@ def cleanup_clip(raw, converted, args, record, record_path):
     atomic_json(record_path, record)
 
 
-def blur_clip(converted, args):
-    """Blur an already-converted clip that was written before privacy entered convert."""
-    from humancoin_datasets.video_privacy_blur.batch import sha256, write_json
-    from humancoin_datasets.video_privacy_blur.gigaai_mask import MASK_PARAMETERS, mask_clip
-    config = dict(MASK_PARAMETERS, face_weights=str(args.face_weights),
-                  weights_sha256=sha256(args.face_weights), device=args.blur_device,
-                  threads=args.blur_threads, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe,
-                  regions={})
-    videos = mask_clip(converted, args.blur_state, config)
-    write_json(converted / PRIVACY_MASK, dict(
-        status="complete", source="post_convert", device=args.blur_device,
-        face_weights=str(args.face_weights), videos=videos))
-    return videos
-
-
 def run_logged_stage(stage, args, raw, converted, stream):
     from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
 
     name = converted.name
     if stage == "convert":
-        if (converted / "meta/info.json").is_file() and (converted / PRIVACY_MASK).is_file():
+        if (converted / "meta/info.json").is_file():
             print(f"REUSE {name}: convert", file=stream, flush=True)
             return None
-        if (converted / "meta/info.json").is_file():
-            print(f"{name}: privacy on existing convert", file=stream, flush=True)
-            return blur_clip(converted, args)
-        print(f"{name}: convert with privacy", file=stream, flush=True)
-        env = None
-        if args.blur_device == "cuda":
-            import os
-            env = dict(os.environ)
-            env["CUDA_VISIBLE_DEVICES"] = args.blur_gpu
+        print(f"{name}: convert", file=stream, flush=True)
         command([args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/gigaai/convert_gigaai.py",
                  "--source", raw, "--output-dir", converted.parent,
-                 "--ffprobe", args.ffprobe, "--ffmpeg", args.ffmpeg,
-                 "--face-weights", args.face_weights,
-                 "--blur-device", args.blur_device, "--blur-threads", args.blur_threads],
-                stream, env=env)
+                 "--ffprobe", args.ffprobe, "--ffmpeg", args.ffmpeg], stream)
         return None
     if stage == "load":
         print(f"{name}: load", file=stream, flush=True)
@@ -173,8 +143,7 @@ def process_clip(uri, args, client, report):
     converted = args.output_root / args.batch_id / clip
     record_path = report / (clip + ".json")
     identity = dict(source=uri, raw=str(raw), output=str(converted),
-                    destination=args.destination, model=args.model, sample_fps=args.sample_fps,
-                    blur_device=args.blur_device, face_weights=str(args.face_weights))
+                    destination=args.destination, model=args.model, sample_fps=args.sample_fps)
     identity_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else dict(
         clip=clip, local_name=clip, identity=identity, identity_hash=identity_hash,
@@ -184,6 +153,9 @@ def process_clip(uri, args, client, report):
     if record.get("identity_hash") != identity_hash:
         previous_identity = dict(record.get("identity", {}))
         previous_identity["destination"] = identity["destination"]
+        # Drop retired blur-in-convert knobs so older records can keep running.
+        for key in ("blur_device", "face_weights", "blur_threads", "blur_gpu"):
+            previous_identity.pop(key, None)
         if previous_identity != identity:
             raise ValueError(f"Existing pipeline record has different settings: {record_path}")
         record.update(identity=identity, identity_hash=identity_hash, status="pending")
@@ -225,9 +197,7 @@ def process_clip(uri, args, client, report):
                     converted, destination, recursive_copy=True, exclude=UPLOAD_EXCLUDE)
             else:
                 with log.open("a", encoding="utf-8") as stream:
-                    result = run_logged_stage(stage, args, raw, converted, stream)
-                    if stage == "convert" and result is not None:
-                        record["stages"][stage]["videos"] = result
+                    run_logged_stage(stage, args, raw, converted, stream)
             record["stages"][stage].update(status="done", finished_at=now())
         except Exception as error:
             record["stages"][stage].update(status="failed", finished_at=now(),
@@ -293,11 +263,6 @@ def main(argv=None):
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
-    parser.add_argument("--face-weights", type=Path, default=REPO / "conf/models/yolov8n-face.pt")
-    parser.add_argument("--blur-device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--blur-threads", type=int, default=8)
-    parser.add_argument("--blur-gpu", default="0",
-                        help="CUDA_VISIBLE_DEVICES value when --blur-device cuda")
     parser.add_argument("--workers", type=int, default=1,
                         help="Concurrent clips; stages within each clip remain sequential")
     cleanup = parser.add_mutually_exclusive_group()
@@ -309,15 +274,10 @@ def main(argv=None):
     parser.add_argument("--prepare-batches", action="store_true",
                         help="Generate and upload missing batch inventories before processing")
     args = parser.parse_args(argv)
-    if (args.workers < 1 or args.blur_threads < 1 or not math.isfinite(args.sample_fps)
-            or args.sample_fps <= 0):
-        parser.error("workers, blur-threads, and sample-fps must be positive")
-    if args.blur_device == "cuda" and not args.blur_gpu.strip():
-        parser.error("blur-gpu is required when blur-device is cuda")
-    for name in ("raw_root", "output_root", "report_root", "ks3_tool", "ks3_config", "face_weights"):
+    if args.workers < 1 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
+        parser.error("workers and sample-fps must be positive")
+    for name in ("raw_root", "output_root", "report_root", "ks3_tool", "ks3_config"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
-    if not args.face_weights.is_file():
-        parser.error(f"Face weights not found: {args.face_weights}")
     args.source, args.destination = prefix(args.source), prefix(args.destination)
     report = args.report_root / args.batch_id
     with batch_lock(report / ".lock"):
@@ -340,12 +300,7 @@ def main(argv=None):
                 raise ValueError("Batch CSV size verification failed")
             paths = read_clip_batch(csv)
             csv.replace(report / csv.name)
-        from humancoin_datasets.video_privacy_blur.batch import directory_lock
-        args.blur_state = report / "privacy_blur"
-        args.blur_state.mkdir(parents=True, exist_ok=True)
-        with directory_lock(args.blur_state / "lock") as lock_fd:
-            args.blur_lock_fd = lock_fd
-            results = run_batch(paths, args, client, report)
+        results = run_batch(paths, args, client, report)
         rows = from_records(report)
         if rows:
             publish(rows, args.batch_id, args.destination,

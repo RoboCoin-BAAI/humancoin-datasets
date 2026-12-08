@@ -96,16 +96,24 @@ bash scripts/shutu/run_background.sh \
   --sample-fps 1 \
   --cap 0
 
-# 一条片段打码。--clip 必须是片段目录，不能写成 batch_0000001
+# 人脸打码。--device 可选 cpu 或 cuda。--clip 必须是片段目录，不能写成 batch_0000001
 # 校验通过后替换左右目 episode_000000.mp4。下沿没有稳定人脸区域时不替换，该目报错退出
 # 状态目录不要放进数据目录
+# GPU
 CUDA_VISIBLE_DEVICES=0 /opt/ego/bin/python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
   --clip "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149" \
   --state-dir "$HOME/data/gigaai_privacy_blur_state" \
   --device cuda \
   --threads 2
 
-# 整批打码。--root 是 batch_XXXXXXX 的上一级
+# CPU
+/opt/ego/bin/python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
+  --clip "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149" \
+  --state-dir "$HOME/data/gigaai_privacy_blur_state" \
+  --device cpu \
+  --threads 8
+
+# 整批打码。--root 是 batch_XXXXXXX 的上一级；同样改 --device cpu|cuda
 CUDA_VISIBLE_DEVICES=0 /opt/ego/bin/python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
   --root "$HOME/data/gigaai_humancoin" \
   --start 1 --end 1 \
@@ -113,17 +121,15 @@ CUDA_VISIBLE_DEVICES=0 /opt/ego/bin/python -m humancoin_datasets.video_privacy_b
   --device cuda \
   --threads 2
 
-# 单批流水线：下载、转化（转化时一次编码做人脸打码）、加载检查、标注、上传。打码失败的片段不上传
+# 单批流水线：下载、转化、加载检查、标注、上传。当前不含人脸打码
 /opt/ego/bin/python scripts/gigaai/pipeline.py \
   --batch-id 1 --delete-local \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg \
-  --sample-fps 1 \
-  --blur-device cuda --blur-gpu 0 --blur-threads 2
+  --sample-fps 1
 
 # 后台按批运行。本地已有 batch_0000001.csv 到 batch_0000504.csv
 bash scripts/gigaai/run_background.sh \
   --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local \
   --ffprobe /opt/ego/bin/ffprobe \
-  --ffmpeg /opt/ego/bin/ffmpeg \
-  --blur-device cuda --blur-gpu 0 --blur-threads 2
+  --ffmpeg /opt/ego/bin/ffmpeg

@@ -9,9 +9,10 @@ pixels are the union of the fixed polygon, the detection boxes, and the
 tracked boxes.
 
 The fixed polygon is the chin that stays on the bottom edge. It does not cover the bench.
-Hand points are only read, to report whether the mask lands on them. The video
-keeps its resolution, frame count, order, and constant frame timing. Hand
-tables and the head trajectory are not written.
+Hand points carve the work area out of every frame's blur mask so YOLO false
+positives do not cover the manipulation. The video keeps its resolution, frame
+count, order, and constant frame timing. Hand tables and the head trajectory
+are not written.
 """
 
 import argparse
@@ -61,7 +62,8 @@ MASK_PARAMETERS = dict(
     move_fraction=0.12,
     kernel=99,
     stable_fraction=0.6,
-    border_margin=0.24,
+    # Bottom band for the operator chin only. 0.24 climbed onto the chest.
+    border_margin=0.12,
     minimum_area=0.004,
     sample_frames=40,
 )
@@ -294,19 +296,36 @@ def offset_boxes(boxes, origin):
     return [(box[0] + x0, box[1] + y0, box[2] + x0, box[3] + y0) for box in boxes]
 
 
+def face_box_allowed(box, shape, border_margin):
+    """Keep chin-band and upper-frame faces; drop mid-frame work-surface false positives."""
+    height, width = shape[:2]
+    cx = (box[0] + box[2]) * 0.5 / max(width - 1, 1)
+    cy = (box[1] + box[3]) * 0.5 / max(height - 1, 1)
+    if cy >= 1.0 - border_margin:
+        return True
+    if cy <= 0.35:
+        return True
+    if cx <= 0.12 or cx >= 0.88:
+        return True
+    return False
+
+
 class FaceFinder:
     """Primary detection, plus a second pass when a face moves or drops out."""
 
-    def __init__(self, detect, shape, move_fraction, scale):
+    def __init__(self, detect, shape, move_fraction, scale, border_margin=0.12):
         self.detect = detect
         self.move_limit = move_fraction * min(shape[:2])
         self.scale = scale
+        self.border_margin = border_margin
+        self.shape = shape
         self.previous = []
         self.primary_boxes = 0
         self.secondary_boxes = 0
 
     def __call__(self, frame):
-        found = nms_merge(self.detect(frame, "primary"))
+        found = [box for box in nms_merge(self.detect(frame, "primary"))
+                 if face_box_allowed(box, self.shape, self.border_margin)]
         self.primary_boxes += len(found)
         if needs_second_pass(self.previous, found, self.move_limit):
             height, width = frame.shape[:2]
@@ -317,6 +336,7 @@ class FaceFinder:
                 crop = frame[y1:y2 + 1, x1:x2 + 1]
                 if crop.size:
                     extra.extend(offset_boxes(self.detect(crop, "review"), (x1, y1)))
+            extra = [box for box in extra if face_box_allowed(box, self.shape, self.border_margin)]
             if extra:
                 found = nms_merge(found + extra)
                 self.secondary_boxes += len(extra)
@@ -365,10 +385,20 @@ def encode_blur(source, output, polygons, finder, config, ffmpeg):
         stdin=subprocess.PIPE)
     tracked = 0
     frame_index = 0
+    work = config.get("work_mask")
     try:
         for frame, regions in temporal_frames(frames(), finder, config["track_gap"]):
             tracked += sum(recovered for _, recovered in regions)
             mask = region_mask(frame.shape, polygons, regions, config["scale"], config["track_scale"])
+            # Keep the chin polygon; only punch YOLO/track boxes off the hands.
+            if hand_points is not None and frame_index < len(hand_points):
+                frame_work = hand_work_mask(frame.shape[:2], hand_points[frame_index].reshape(-1, 2))
+            elif work is not None:
+                frame_work = work
+            else:
+                frame_work = None
+            if frame_work is not None and frame_work.any():
+                mask = fixed | (mask & ~fixed & ~frame_work)
             if not mask.any():
                 empty += 1
                 if len(review_indexes) < 8:
@@ -397,7 +427,6 @@ def encode_blur(source, output, polygons, finder, config, ffmpeg):
         raise RuntimeError(f"Blurred video timing or size changed: {validated} != {source_info}")
     hand_fraction = None if not total else covered / total
     fixed_mask = region_mask((height, width, 3), polygons, [], config["scale"], config["track_scale"])
-    work = config.get("work_mask")
     work_overlap = None if work is None or not fixed_mask.any() else float((fixed_mask & work).sum() / fixed_mask.sum())
     return dict(
         frames=frame_index, width=width, height=height, fps=source_info["fps"],
@@ -501,7 +530,8 @@ def mask_video(clip, side, state, config, detect):
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(f".{destination.stem}.gigaai-mask.mp4")
         save_preview(preview_frame, polygons, destination.with_name(f"{side}_region.jpg"))
-    finder = FaceFinder(detect, preview_frame.shape, config["move_fraction"], config["scale"])
+    finder = FaceFinder(detect, preview_frame.shape, config["move_fraction"], config["scale"],
+                        config["border_margin"])
     try:
         details = encode_blur(source, temporary, polygons, finder, camera_config, config.get("ffmpeg", "ffmpeg"))
     except Exception:

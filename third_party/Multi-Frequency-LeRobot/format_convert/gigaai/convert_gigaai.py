@@ -4,20 +4,19 @@ A clip is one ``{recording}_{window}.mcap``. It carries two Kannala-Brandt
 fisheye views, 21-joint hands in a trajectory world, and a head pose.
 Kannala-Brandt is the equidistant model used by the L1 stereo rectifier.
 Both views are undistorted and stereo-rectified with ``balance=0``, then
-cropped by the L1 valid-border rule. They are published as
-``observation.images.head_left_rectified`` and
-``observation.images.head_right_rectified``. With ``--face-weights``, faces are
-blurred while those videos are encoded, so the dataset never keeps a clear
-copy; ``calibrations/privacy_mask.json`` records that step. Hand points are
-transformed into that frame's rectified left camera. An invalid hand keeps a
-zero placeholder so the timeline stays aligned with the video. IMU samples
-stay on their own clock and are written as ``observation.imu``. The supplier
-world poses are saved as ``observation.head_pose`` and
-``observation.head_left_camera_pose``. The rigid head-to-left-camera transform
-is written once in ``calibrations/source_geometry.json``. Stereo calibration
-uses ``calibrations/dataset_manifest.json`` and
-``calibrations/rectify_params.yaml``. ``meta/tasks.jsonl`` keeps one empty
-task. Scene and task labels stay in the annotation file.
+cropped by the L1 valid-border rule and center-cropped to the fixed
+``OUTPUT_SIZE`` so every clip publishes the same resolution. They are published
+as ``observation.images.head_left_rectified`` and
+``observation.images.head_right_rectified``. Hand points are transformed into
+that frame's rectified left camera. An invalid hand keeps a zero placeholder
+so the timeline stays aligned with the video. IMU samples stay on their own
+clock and are written as ``observation.imu``. The supplier world poses are
+saved as ``observation.head_pose`` and ``observation.head_left_camera_pose``.
+The rigid head-to-left-camera transform is written once in
+``calibrations/source_geometry.json``. Stereo calibration uses
+``calibrations/dataset_manifest.json`` and ``calibrations/rectify_params.yaml``.
+``meta/tasks.jsonl`` keeps one empty task. Scene and task labels stay in
+the annotation file.
 
 Example:
   python format_convert/gigaai/convert_gigaai.py \\
@@ -55,6 +54,8 @@ spec.loader.exec_module(layout)
 
 FPS = 30.0
 PERIOD_NS = 1_000_000_000 / FPS
+# Valid-ROI crop height varies by recording; pin one published size for all clips.
+OUTPUT_SIZE = (1920, 1166)
 CAMERAS = {"left": image_feature("head_left_rectified"), "right": image_feature("head_right_rectified")}
 CAMERA_TOPICS = {"left": "/cam0/video", "right": "/cam1/video"}
 INFO_TOPICS = {"left": "/cam0/camera_info", "right": "/cam1/camera_info"}
@@ -383,6 +384,33 @@ def source_calibration(decoded):
     return matrix, distortion, (width, height)
 
 
+def center_crop_to_size(maps, params, size, roi, target=OUTPUT_SIZE):
+    """Crop the valid stereo region to one fixed even width/height for every clip."""
+    from humancoin_datasets.stereo_rectification.rectify_video import crop_remap_maps
+
+    target_width, target_height = int(target[0]), int(target[1])
+    if target_width % 2 or target_height % 2 or target_width <= 0 or target_height <= 0:
+        raise ValueError(f"Output size must be positive even numbers: {target}")
+    width, height = size
+    if width < target_width or height < target_height:
+        raise ValueError(
+            f"Valid rectified region {width}x{height} is smaller than fixed output "
+            f"{target_width}x{target_height}")
+    x0 = (width - target_width) // 2
+    y0 = (height - target_height) // 2
+    local = (x0, y0, x0 + target_width, y0 + target_height)
+    maps = [crop_remap_maps(*pair, local) for pair in maps]
+    params = {key: value.copy() for key, value in params.items()}
+    for key in ("P1", "P2"):
+        params[key][0, 2] -= x0
+        params[key][1, 2] -= y0
+    params["Q"][0, 3] += x0
+    params["Q"][1, 3] += y0
+    rx0, ry0, _, _ = roi
+    roi = (rx0 + x0, ry0 + y0, rx0 + x0 + target_width, ry0 + y0 + target_height)
+    return maps, params, (target_width, target_height), roi
+
+
 def rectify_geometry(cameras, extrinsics):
     """Undistort and stereo-rectify with the L1 equidistant path, balance 0."""
     models, size = [], None
@@ -408,6 +436,7 @@ def rectify_geometry(cameras, extrinsics):
     maps = [model.generate_stereo_remap(params[f"R{index}"], params[f"P{index}"], *size)
             for index, model in enumerate(models, 1)]
     maps, params, size, roi = crop_output_maps(maps, params, size)
+    maps, params, size, roi = center_crop_to_size(maps, params, size, roi, OUTPUT_SIZE)
     return maps, params, size, roi, sources
 
 
@@ -486,47 +515,7 @@ def calibration_documents(dataset_name, dataset_dir, cameras, params, size, roi,
     return manifest, geometry, rectify
 
 
-def iter_rectified_frames(packets, maps):
-    for frame in iter_h264_frames(packets):
-        image = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-        yield cv2.remap(image, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-
-
-def sample_rectified_frames(packets, maps, count, sample_count):
-    if count <= sample_count:
-        wanted = set(range(count))
-    else:
-        wanted = {int(round(item)) for item in np.linspace(0, count - 1, sample_count)}
-    frames = []
-    for index, frame in enumerate(iter_rectified_frames(packets, maps)):
-        if index in wanted:
-            frames.append(frame.copy())
-    if not frames:
-        raise RuntimeError("No rectified frames available for face-mask sampling")
-    return frames
-
-
-def privacy_detector(config):
-    from humancoin_datasets.video_privacy_blur.utils import choose_device
-    from ultralytics import YOLO
-    import torch
-    threads = int(config["threads"])
-    cv2.setNumThreads(threads)
-    torch.set_num_threads(threads)
-    device = choose_device(config["device"])
-    model = YOLO(config["face_weights"])
-
-    def detect(frame, which):
-        conf = config["conf"] if which == "primary" else config["review_conf"]
-        result = model(frame, device=device, conf=conf, imgsz=config["imgsz"], verbose=False)[0]
-        if result.boxes is None or len(result.boxes) == 0:
-            return []
-        return [tuple(map(int, item)) for item in result.boxes.xyxy.cpu().numpy()]
-
-    return detect
-
-
-def write_rectified_video(packets, maps, target, count, ffmpeg, privacy=None):
+def write_rectified_video(packets, maps, target, count, ffmpeg):
     height, width = maps[0].shape
     target.parent.mkdir(parents=True, exist_ok=True)
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
@@ -539,33 +528,13 @@ def write_rectified_video(packets, maps, target, count, ffmpeg, privacy=None):
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=errors)
         try:
             frames = 0
-            if privacy is None:
-                for frame in iter_rectified_frames(packets, maps):
-                    process.stdin.write(np.ascontiguousarray(frame).tobytes())
-                    frames += 1
-                    if frames == 1 or frames % 300 == 0:
-                        print(f"[{target.parent.name}] {frames}", flush=True)
-            else:
-                from humancoin_datasets.video_privacy_blur.gigaai_mask import (
-                    FaceFinder, blur_masked, region_mask)
-                from humancoin_datasets.video_privacy_blur.temporal import temporal_frames
-                finder = FaceFinder(privacy["detect"], (height, width, 3),
-                                    privacy["move_fraction"], privacy["scale"])
-                empty = 0
-                for frame, regions in temporal_frames(
-                        iter_rectified_frames(packets, maps), finder, privacy["track_gap"]):
-                    mask = region_mask(frame.shape, privacy["polygons"], regions,
-                                       privacy["scale"], privacy["track_scale"])
-                    if not mask.any():
-                        empty += 1
-                    blurred = blur_masked(frame, mask, privacy["kernel"])
-                    process.stdin.write(np.ascontiguousarray(blurred).tobytes())
-                    frames += 1
-                    if frames == 1 or frames % 300 == 0:
-                        print(f"[{target.parent.name}] {frames}", flush=True)
-                if empty:
-                    raise RuntimeError(
-                        f"{target.parent.name} has {empty} frames with no face mask during convert")
+            for frame in iter_h264_frames(packets):
+                image = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                process.stdin.write(cv2.remap(
+                    image, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT).tobytes())
+                frames += 1
+                if frames == 1 or frames % 300 == 0:
+                    print(f"[{target.parent.name}] {frames}", flush=True)
             process.stdin.close()
             if process.wait() != 0:
                 raise RuntimeError(f"Video encoder failed: {log.read_text(errors='replace')}")
@@ -578,7 +547,7 @@ def write_rectified_video(packets, maps, target, count, ffmpeg, privacy=None):
     log.unlink(missing_ok=True)
 
 
-def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
+def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
     source, output = Path(source).resolve(), Path(output).resolve()
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
@@ -595,8 +564,6 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
         recording["points"][side] = values.astype(np.float32)
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix="." + output.name + "-", dir=output.parent))
-    detect = privacy_detector(privacy) if privacy is not None else None
-    privacy_report = {}
     try:
         data = stage / "data/chunk-000/episode_000000"
         data.mkdir(parents=True)
@@ -604,34 +571,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
         features, stats = {}, {}
         for side, key in CAMERAS.items():
             target = stage / layout.DEFAULT_VIDEO_PATH.format(episode_chunk=0, episode_index=0, video_key=key)
-            side_maps = maps[{"left": 0, "right": 1}[side]]
-            camera_privacy = None
-            if privacy is not None:
-                from humancoin_datasets.video_privacy_blur.gigaai_mask import (
-                    hand_work_mask, project_points, propose_polygons, save_preview)
-                samples = sample_rectified_frames(
-                    recording["packets"][side], side_maps, count, privacy["sample_frames"])
-                hands = np.concatenate(
-                    [recording["points"]["left"], recording["points"]["right"]], axis=1)
-                projection = params["P1" if side == "left" else "P2"]
-                hand_pixels = project_points(hands, projection)
-                work = hand_work_mask(samples[0].shape[:2], hand_pixels.reshape(-1, 2))
-                polygons = propose_polygons(
-                    samples, privacy["border_margin"], privacy["stable_fraction"],
-                    privacy["minimum_area"], work)
-                if not polygons:
-                    raise RuntimeError(
-                        f"{side} has no stable border face region during convert")
-                save_preview(samples[len(samples) // 2], polygons,
-                             stage / "calibrations" / f"{side}_privacy_region.jpg")
-                camera_privacy = dict(
-                    detect=detect, polygons=polygons,
-                    move_fraction=privacy["move_fraction"], scale=privacy["scale"],
-                    track_gap=privacy["track_gap"], track_scale=privacy["track_scale"],
-                    kernel=privacy["kernel"])
-                privacy_report[side] = dict(polygons=polygons, sample_frames=len(samples))
-            write_rectified_video(
-                recording["packets"][side], side_maps, target, count, ffmpeg, camera_privacy)
+            write_rectified_video(recording["packets"][side], maps[{"left": 0, "right": 1}[side]], target, count, ffmpeg)
             probed = video_description(target, ffprobe)
             if (probed["frames"] != count or probed["width"] != size[0] or probed["height"] != size[1]
                     or abs(probed["fps"] - FPS) > 1e-3):
@@ -701,10 +641,6 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
         write_json(stage / "calibrations/dataset_manifest.json", manifest)
         write_json(stage / "calibrations/source_geometry.json", geometry)
         write_json(stage / "calibrations/rectify_params.yaml", rectify)
-        if privacy is not None:
-            write_json(stage / "calibrations/privacy_mask.json", dict(
-                status="complete", source="convert", device=privacy["device"],
-                face_weights=privacy["face_weights"], cameras=privacy_report))
         labels = recording["labels"]
         write_json(stage / "annotation/raw_episode_000000_structured.json", dict(
             schema_version="1.0", episode_dir=str(output / "data/chunk-000/episode_000000"),
@@ -725,22 +661,9 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
-    result = dict(output=str(output), frames=count, invalid_hand_frames=recording["invalid"],
-                  held_pose_frames=recording["held_pose_frames"],
-                  imu_samples=0 if imu is None else len(imu[0]), features=len(features))
-    if privacy is not None:
-        result["privacy_mask"] = privacy_report
-    return result
-
-
-def privacy_config(face_weights, device="cpu", threads=8):
-    from humancoin_datasets.video_privacy_blur.batch import sha256
-    from humancoin_datasets.video_privacy_blur.gigaai_mask import MASK_PARAMETERS
-    weights = Path(face_weights).expanduser().resolve()
-    if not weights.is_file():
-        raise FileNotFoundError(f"Face weights not found: {weights}")
-    return dict(MASK_PARAMETERS, face_weights=str(weights), weights_sha256=sha256(weights),
-                device=device, threads=int(threads))
+    return dict(output=str(output), frames=count, invalid_hand_frames=recording["invalid"],
+                held_pose_frames=recording["held_pose_frames"],
+                imu_samples=0 if imu is None else len(imu[0]), features=len(features))
 
 
 def main():
@@ -749,24 +672,16 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--ffmpeg", default="ffmpeg")
-    parser.add_argument("--face-weights", type=Path,
-                        help="Blur faces while encoding the rectified videos")
-    parser.add_argument("--blur-device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--blur-threads", type=int, default=8)
     args = parser.parse_args()
     source = args.source.expanduser().resolve()
     clips = [source] if source.is_file() else sorted(source.glob("*.mcap"))
     if not clips:
         raise SystemExit(f"No mcap files in {source}")
-    privacy = None
-    if args.face_weights is not None:
-        privacy = privacy_config(args.face_weights, args.blur_device, args.blur_threads)
     failed = 0
     for clip in clips:
         output = args.output_dir.expanduser().resolve() / clip.stem
         try:
-            print(json.dumps(convert(clip, output, args.ffprobe, args.ffmpeg, privacy),
-                             ensure_ascii=False), flush=True)
+            print(json.dumps(convert(clip, output, args.ffprobe, args.ffmpeg), ensure_ascii=False), flush=True)
         except Exception as error:
             failed += 1
             print(f"Failed {clip.name}: {error}", file=sys.stderr, flush=True)

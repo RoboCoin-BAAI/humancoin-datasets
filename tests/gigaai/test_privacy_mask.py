@@ -9,7 +9,7 @@ import pytest
 
 from humancoin_datasets.video_privacy_blur.gigaai_mask import (
     CAMERAS, HAND_JOINTS, FaceFinder, blur_masked, border_skin, discover_clip,
-    hand_work_mask, mask_clip, needs_second_pass, normalized_polygons,
+    face_box_allowed, hand_work_mask, mask_clip, needs_second_pass, normalized_polygons,
     occlusion_fraction, point_hits, polygon_mask, project_points, propose_polygons,
     region_mask, skin_mask,
 )
@@ -58,6 +58,25 @@ def test_work_area_is_removed_from_the_fixed_polygon():
     covered = polygon_mask(frame.shape[:2], polygons)
     assert covered[-2, 90]
     assert not covered[-2, 20]
+
+
+def test_detection_boxes_do_not_cover_hand_work_area():
+    shape = (48, 64, 3)
+    polygons = [[[0.2, 0.8], [0.8, 0.8], [0.8, 1.0], [0.2, 1.0]]]
+    fixed = polygon_mask(shape[:2], polygons)
+    mask = region_mask(shape, polygons, [((8, 8, 40, 36), False)], 1.5, 1.35)
+    assert mask[20, 24]
+    work = hand_work_mask(shape[:2], np.array([[24.0, 20.0]]))
+    protected = fixed | (mask & ~fixed & ~work)
+    assert not protected[20, 24]
+    assert protected[44, 32]
+
+
+def test_mid_frame_detections_are_rejected():
+    shape = (100, 120, 3)
+    assert face_box_allowed((40, 80, 60, 95), shape, 0.12)
+    assert face_box_allowed((40, 5, 60, 25), shape, 0.12)
+    assert not face_box_allowed((40, 40, 70, 70), shape, 0.12)
 
 
 def test_union_covers_the_polygon_and_a_detection_box():

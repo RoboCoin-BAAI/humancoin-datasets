@@ -88,26 +88,33 @@ python third_party/argus/review/base/run.py \
   --sample-fps 1 \
   --cap 0
 
-#人脸打码。校验通过后替换原来的 episode_000000.mp4，状态目录不要放进数据目录
+# 人脸打码。--device 可选 cpu 或 cuda；校验通过后替换 episode_000000.mp4，状态目录不要放进数据目录
+# CPU
 python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
-  --clip "$HOME/data/gigaai_humancoin/batch_0000001/" \
+  --clip "$HOME/data/gigaai_humancoin/batch_0000001/019d4f4c-5f53-75be-80c8-b6eea76083cc_0641-0711" \
   --state-dir "$HOME/data/gigaai_privacy_blur_state" \
   --device cpu \
   --threads 8
 
-#整批打码。校验通过后替换原来的 episode_000000.mp4，状态目录不要放进数据目录
+# GPU（本机有可用 CUDA 时）
+python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
+  --clip "$HOME/data/gigaai_humancoin/batch_0000001/019d4f4c-5f53-75be-80c8-b6eea76083cc_0641-0711" \
+  --state-dir "$HOME/data/gigaai_privacy_blur_state" \
+  --device cuda \
+  --threads 2
+
+# 整批打码。同样用 --device cpu 或 --device cuda
 python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
   --root "$HOME/data/gigaai_humancoin" \
   --start 1 --end 1 \
   --state-dir "$HOME/data/gigaai_privacy_blur_state" \
-  --device cpu \
-  --threads 8
+  --device cuda \
+  --threads 2
 
-# 单批流水线：下载、转化（转化时一次编码做人脸打码）、加载检查、标注、上传。标注 --sample-fps 为 1
+# 单批流水线：下载、转化、加载检查、标注、上传。当前不含人脸打码。标注 --sample-fps 为 1
 python scripts/gigaai/pipeline.py \
   --batch-id 2 --delete-local \
-  --sample-fps 1 \
-  --blur-device cuda --blur-gpu 0 --blur-threads 2
+  --sample-fps 1
 
 # 后台按批运行。run_background.sh 里写死了 /opt/ego/bin/python，这台机器用当前 ego 环境直接启动
 mkdir -p "$HOME/logs/gigaai"
