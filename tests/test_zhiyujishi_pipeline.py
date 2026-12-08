@@ -82,7 +82,8 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
     ids = ("186460", "186461")
     sources = {name: pipeline.SOURCE + f"场景/任务/jysc007/{name}/" for name in ids}
     destination = "ks3://test-bucket/publish/"
-    targets = {name: destination + f"l1_study_room_organize_task_1920x1180_30fps_2views/{name}/" for name in ids}
+    group = destination + "l1_study_room_organize_task_1920x1180_30fps_2views/"
+    targets = {name: group + f"l1_study_room_organize_desk-{name}/" for name in ids}
     final_csv = destination + f"final_batch_csv/{batch}.csv"
     csv_root = tmp_path / "batches"
     csv_root.mkdir()
@@ -165,7 +166,7 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
             if name == ids[1] and fail_annotation:
                 raise RuntimeError("mock Argus failure")
             (dataset / pipeline.FINAL_ANNOTATION).write_text(json.dumps(dict(
-                scene_classification={"area": "study_room"}, common_task_name="organize_task",
+                scene_classification={"area": "study_room"}, common_task_name="organize_task", task_name="organize desk",
             )))
 
     monkeypatch.setattr(pipeline, "KS3Downloader", Downloader)
@@ -181,11 +182,16 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
     assert list(csv.reader(io.StringIO(objects[final_csv].decode("utf-8-sig"))))[1:] == [
         [sources[ids[0]], targets[ids[0]]]
     ]
+    record_path = reports / batch / f"{ids[0]}.json"
+    old_record = json.loads(record_path.read_text())
+    old_record["upload"]["destination_uri"] = group + f"{ids[0]}/"
+    record_path.write_text(json.dumps(old_record))
     failure = json.loads((reports / batch / f"{ids[1]}.json").read_text())["failure"]
     assert failure["stage"] == "annotate"
     events.clear()
     assert pipeline.main(args) == 1
-    assert events == [("client", None)]
+    assert events == [("client", None), ("remote-check", group)]
+    assert json.loads(record_path.read_text())["upload"]["destination_uri"] == targets[ids[0]]
 
     fail_annotation = False
     events.clear()

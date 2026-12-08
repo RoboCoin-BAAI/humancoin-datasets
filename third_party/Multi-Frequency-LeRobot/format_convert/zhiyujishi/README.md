@@ -29,14 +29,16 @@
 
 ## KS3 分组预览
 
-`--batch-dir` 可指定单条转换结果或整批目录。分组名格式为 `l1_{area}_{common_task_name}_{宽}x{高}_{fps}fps_{views}views`，组内子目录使用原录制 ID。分组优先读取 Argus 正式标注，否则读取结构化供应商标注。`--dry-run` 只在本地打印目标路径。
+`--batch-dir` 可指定单条转换结果或整批目录。上传需要 Argus 正式标注。外层分组使用 `l1_{area}_{common_task_name}_{宽}x{高}_{fps}fps_{views}views`，组内使用 `l1_{area}_{task_name}-{原录制ID}`。`area`、`common_task_name` 和 `task_name` 来自 `annotation/episode_000000_structured.json`，任务名中的空格转为下划线。`--dry-run` 只在本地打印目标路径。
 
 ```bash
 .venv/bin/python -m humancoin_datasets.upload_data.zhiyujishi.run \
-  --batch-dir "$HOME/Documents/智域基石/转换标注_原始" \
+  --batch-dir "$HOME/Documents/智域基石/zhiyujishi_humancoin/l1_study_room_pack_box-186463" \
   --destination ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/ \
   --dry-run
 ```
+
+暂停批次流水线后，可在仓库根目录运行 `/opt/ego/bin/python -m scripts.zhiyujishi.migrate_upload_names` 预览已上传录制的改名。带 `--apply` 时，先在 KS3 内复制并核对对象大小和 ETag，再更新已有的 `final_batch_csv`，最后移除旧键。续跑会将已迁移录制的上传回执更新到新路径。
 
 ## 批次流水线
 

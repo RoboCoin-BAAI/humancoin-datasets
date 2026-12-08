@@ -23,15 +23,14 @@ from humancoin_datasets.download_data.zhiyujishi.inventory import REQUIRED_FILES
 from humancoin_datasets.upload_data.base.cleanup import cleanup
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.zhiyujishi.run import STEREO_KEYS, plan as upload_plan, read_metadata
+from humancoin_datasets.upload_data.zhiyujishi.run import (
+    DESTINATION, FINAL_ANNOTATION, RAW_ANNOTATION, STEREO_KEYS, plan as upload_plan, read_metadata,
+)
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
 
 CONVERTER = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/zhiyujishi/convert_zhiyujishi.py"
 ARGUS = REPO / "third_party/argus/review/base/run.py"
-DESTINATION = "ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/"
-RAW_ANNOTATION = "annotation/raw_episode_000000_structured.json"
-FINAL_ANNOTATION = "annotation/episode_000000_structured.json"
 
 
 def batch_sources(csv_path):
@@ -66,6 +65,28 @@ def load_batch_sources(csv_path, client):
     return recordings
 
 
+def migrated_upload(receipt, name, client):
+    old_uri = receipt["destination_uri"]
+    if not old_uri.endswith(f"/{name}/"):
+        return receipt
+    group = old_uri.removesuffix(f"{name}/")
+    candidates = {}
+    for item in client.objects(group):
+        relative = item["uri"].removeprefix(group)
+        dataset, _, path = relative.partition("/")
+        renamed = dataset.startswith("l1_") and dataset.endswith(f"-{name}")
+        if (renamed or dataset == name) and path and not path.endswith("/"):
+            candidates.setdefault(dataset, {})[path] = item["size"]
+    expected = receipt["file_sizes"]
+    legacy = candidates.pop(name, {})
+    targets = [group + dataset + "/" for dataset, files in candidates.items() if files == expected]
+    if not targets and expected and legacy == expected:
+        return receipt
+    if len(targets) != 1:
+        raise ValueError(f"Expected one verified renamed upload for {old_uri}; check migrate_upload_names.py")
+    return dict(receipt, destination_uri=targets[0])
+
+
 def process_recording(source, name, batch, args, client, report):
     raw = args.raw_root / batch / name
     converted = args.output_root / batch / name
@@ -85,6 +106,10 @@ def process_recording(source, name, batch, args, client, report):
         record = {"identity": identity}
         atomic_json(record_path, record)
     if "upload" in record:
+        receipt = migrated_upload(record["upload"], name, client)
+        if receipt != record["upload"]:
+            record["upload"] = receipt
+            atomic_json(record_path, record)
         print(f"{name}: reusing verified upload", flush=True)
         return record
 
@@ -270,7 +295,7 @@ def main(argv=None):
             print(f"{batch}: {len(recordings)} recordings from {csv_path}", flush=True)
             if args.dry_run:
                 for source, name in recordings:
-                    print(f"{source} -> {args.destination}l1_<area>_<common_task_name>_<width>x<height>_<fps>fps_<views>views/{name}/")
+                    print(f"{source} -> {args.destination}l1_<area>_<common_task_name>_<width>x<height>_<fps>fps_<views>views/l1_<area>_<task_name>-{name}/")
             elif not run_batch(batch, recordings, args, client):
                 failed = True
         except (OSError, RuntimeError, ValueError) as error:

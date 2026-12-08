@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 
 from humancoin_datasets.upload_data.base.publication import is_group_label, publication_group
@@ -12,6 +13,9 @@ from humancoin_datasets.upload_data.readme_upload.check_load import validate_dat
 
 
 STEREO_KEYS = ("observation.images.head_left_rectified", "observation.images.head_right_rectified")
+RAW_ANNOTATION = "annotation/raw_episode_000000_structured.json"
+FINAL_ANNOTATION = "annotation/episode_000000_structured.json"
+DESTINATION = "ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/"
 
 
 def read_metadata(path):
@@ -21,6 +25,36 @@ def read_metadata(path):
     if not isinstance(value, dict):
         raise ValueError(f"Expected a JSON object: {path}")
     return value
+
+
+def source_recording_id(raw, path):
+    source = raw.get("source")
+    origin = raw.get("annotation_provenance")
+    file = source.get("file") if isinstance(source, dict) else None
+    if (not isinstance(origin, dict) or origin.get("provider") != "zhiyujishi"
+            or not isinstance(file, str) or Path(file).name != "annotation.json"
+            or not re.fullmatch(r"[0-9]+", Path(file).parent.name)):
+        raise ValueError(f"Expected a Zhiyujishi source annotation and recording ID: {path}")
+    return Path(file).parent.name
+
+
+def publication_parts(sample, info, labels, recording_id):
+    features = info.get("features")
+    if not isinstance(features, dict) or not all(
+        isinstance(features.get(key), dict) and features[key].get("dtype") == "video" for key in STEREO_KEYS
+    ):
+        raise ValueError(f"Expected both rectified head videos: {sample}")
+    scene = labels.get("scene_classification")
+    area = scene.get("area") if isinstance(scene, dict) else None
+    task = labels.get("common_task_name")
+    if not is_group_label(area) or not is_group_label(task) or not task.endswith("_task"):
+        raise ValueError(f"Invalid area or common_task_name for {sample}")
+    name = labels.get("task_name")
+    name = re.sub(r"[\s-]+", "_", name.strip().lower()) if isinstance(name, str) else None
+    if not is_group_label(name):
+        raise ValueError(f"Invalid task_name in {sample}/{FINAL_ANNOTATION}")
+    group = publication_group(sample, info, STEREO_KEYS[0], area, task)
+    return group, f"l1_{area}_{name}-{recording_id}"
 
 
 def plan(batch, destination):
@@ -40,32 +74,12 @@ def plan(batch, destination):
         if sample.is_symlink():
             raise ValueError(f"Dataset must not be a symlink: {sample}")
         info = read_metadata(sample / "meta/info.json")
-        features = info.get("features")
-        if not isinstance(features, dict) or not all(
-            isinstance(features.get(key), dict) and features[key].get("dtype") == "video" for key in STEREO_KEYS
-        ):
-            raise ValueError(f"Expected both rectified head videos: {sample}")
-
-        raw_path = sample / "annotation/raw_episode_000000_structured.json"
-        raw = read_metadata(raw_path)
-        source = raw.get("source")
-        origin = raw.get("annotation_provenance")
-        if (not isinstance(origin, dict) or origin.get("provider") != "zhiyujishi"
-                or not isinstance(source, dict) or not isinstance(source.get("file"), str)
-                or Path(source["file"]).name != "annotation.json" or not Path(source["file"]).parent.name):
-            raise ValueError(f"Expected a Zhiyujishi source annotation and recording ID: {raw_path}")
-        recording_id = Path(source["file"]).parent.name
-        repo_id = repo_id_for(sample, "HumanCOIN", f"HumanCOIN/{recording_id}")
-
-        annotation = sample / "annotation/episode_000000_structured.json"
-        labels = read_metadata(annotation) if annotation.exists() or annotation.is_symlink() else raw
-        scene = labels.get("scene_classification")
-        area = scene.get("area") if isinstance(scene, dict) else None
-        task = labels.get("common_task_name")
-        if not is_group_label(area) or not is_group_label(task) or not task.endswith("_task"):
-            raise ValueError(f"Invalid area or common_task_name for {sample}")
-        group = publication_group(sample, info, STEREO_KEYS[0], area, task)
-        target = prefix(f"{destination}{group}/{recording_id}")
+        raw_path = sample / RAW_ANNOTATION
+        recording_id = source_recording_id(read_metadata(raw_path), raw_path)
+        labels = read_metadata(sample / FINAL_ANNOTATION)
+        group, name = publication_parts(sample, info, labels, recording_id)
+        repo_id = repo_id_for(sample, "HumanCOIN", f"HumanCOIN/{name}")
+        target = prefix(f"{destination}{group}/{name}")
         if target in targets:
             raise ValueError(f"Duplicate upload target: {target}")
         targets.add(target)
