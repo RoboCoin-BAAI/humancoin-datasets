@@ -28,6 +28,7 @@ from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
 CONVERTER = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/zhiyujishi/convert_zhiyujishi.py"
 ARGUS = REPO / "third_party/argus/review/base/run.py"
+DESTINATION = "ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/"
 RAW_ANNOTATION = "annotation/raw_episode_000000_structured.json"
 FINAL_ANNOTATION = "annotation/episode_000000_structured.json"
 
@@ -190,7 +191,8 @@ def main(argv=None):
     parser.add_argument("--raw-root", type=Path, default=Path.home() / "data/zhiyujishi")
     parser.add_argument("--output-root", type=Path, default=Path.home() / "data/zhiyujishi_humancoin")
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data/zhiyujishi_pipeline")
-    parser.add_argument("--destination", default=os.environ.get("ZHIYUJISHI_KS3_DESTINATION"))
+    parser.add_argument("--destination", default=os.environ.get("ZHIYUJISHI_KS3_DESTINATION") or DESTINATION,
+                        help="KS3 publication root; defaults to the zhiyujishi_humancoin prefix")
     parser.add_argument("--ks3-tool", type=Path, default=Path("/opt/ks3/ks3util-2.18"))
     parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
     parser.add_argument("--ffmpeg", default="ffmpeg")
@@ -223,13 +225,10 @@ def main(argv=None):
     if (not args.model.startswith(("qwen", "dashscope/")) or not math.isfinite(args.sample_fps)
             or args.sample_fps <= 0 or args.workers < 1 or not 1 <= args.jobs <= 10000):
         parser.error("Expected a Qwen model, positive sample FPS and --workers, and --jobs between 1 and 10000")
-    if not args.dry_run and not args.destination:
-        parser.error("Set --destination or ZHIYUJISHI_KS3_DESTINATION")
-    if args.destination:
-        try:
-            args.destination = prefix(args.destination)
-        except ValueError as error:
-            parser.error(str(error))
+    try:
+        args.destination = prefix(args.destination)
+    except ValueError as error:
+        parser.error(str(error))
     for key in ("raw_root", "output_root", "report_root"):
         setattr(args, key, getattr(args, key).expanduser().resolve())
     roots = (args.raw_root, args.output_root, args.report_root)
@@ -244,9 +243,8 @@ def main(argv=None):
             recordings = batch_sources(csv_path)
             print(f"{batch}: {len(recordings)} recordings from {csv_path}", flush=True)
             if args.dry_run:
-                root = args.destination or "<KS3 destination>/"
                 for source, name in recordings:
-                    print(f"{source} -> {root}l1_<area>_<common_task_name>_<width>x<height>_<fps>fps_<views>views/{name}/")
+                    print(f"{source} -> {args.destination}l1_<area>_<common_task_name>_<width>x<height>_<fps>fps_<views>views/{name}/")
             elif not run_batch(batch, recordings, args, client):
                 failed = True
         except (OSError, RuntimeError, ValueError) as error:

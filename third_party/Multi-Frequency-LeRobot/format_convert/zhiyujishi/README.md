@@ -9,7 +9,7 @@
   --ffmpeg /opt/ego/bin/ffmpeg
 ```
 
-批次目录下每条录制包含 `data.mcap` 和 `annotation.json`，输出为 `--output-dir` 下的同名 HumanCOIN 多频数据集。`meta/info.json` 的 `codebase_version` 沿用京东发布约定，填写 `v2.1`。`--source` 也可直接指向一条录制或其 `data.mcap`，此时 `--output-dir` 为该条数据集的最终路径。已有数据集会拒绝覆盖。批次中某条失败后继续处理其他录制，最终返回非零状态。
+批次目录下每条录制包含 `data.mcap` 和 `annotation.json`，输出为 `--output-dir` 下的同名 HumanCOIN 多频数据集。`meta/info.json` 的 `codebase_version` 沿用京东发布约定，填写 `v2.1`，`robot_type` 填写 `ego`。`--source` 也可直接指向一条录制或其 `data.mcap`，此时 `--output-dir` 为该条数据集的最终路径。已有数据集会拒绝覆盖。批次中某条失败后继续处理其他录制，最终返回非零状态。
 
 `--ffmpeg` 指定支持 `libx264` 的编码器，默认从 `PATH` 查找 `ffmpeg`。Python 依赖见 `requirements.txt`。`--task` 可覆盖任务名，`--fps` 默认为 30，仅指定 MP4 播放帧率。采集时间相对于左目首帧写入 Parquet。
 
@@ -17,7 +17,7 @@
 
 `calibrations/rectify_params.yaml` 保存 `R1/R2/P1/P2/Q`、裁切区域和输出分辨率。`calibrations/dataset_manifest.json` 保存左右目校正内参 `fx/fy/cx/cy`、以米为单位的基线、源外参方向、视频路径及字段名。`calibrations/source_camera_calibration.json` 保存 MCAP 原始标定附件。
 
-双手 3D 点在校正前通过源左图的 2D 点验证坐标约定。`observation.raw_hand_left_points` 和 `observation.raw_hand_right_points` 的 `raw_` 标识供应商手点，两者均使用矫正左目坐标，2D 点可用 `P1` 得到。保留 IMU 和源 SLAM 位姿的原始采样时间与坐标系。
+双手 3D 点在校正前通过源左图的 2D 点验证坐标约定。`observation.raw_hand_left_points` 和 `observation.raw_hand_right_points` 的 `raw_` 标识供应商手点，两者均使用矫正左目坐标，2D 点可用 `P1` 得到。原始 `/ab/slam/pose` 保存为 `observation.head_left_camera_pose.parquet`，记录供应商校正左目在 SLAM 世界坐标系中的位姿。IMU 和位姿均保留原始采样时间与坐标系。
 
 与京东的文件布局一致，供应商标注整理后写入 `annotation/raw_episode_000000_structured.json`。文件保留有效片段的动作描述、物品名、手别和原始动作词，并记录源 `annotation.json` 的路径和 SHA256。完整原文件保存在源录制目录。有效时间区间与视频时间范围取交集。任务描述来自源标注或 `--task`，缺失时留空，同时写入 `meta/tasks.jsonl` 和 `meta/episodes.jsonl`。
 
@@ -32,9 +32,9 @@
 `--batch-dir` 可指定单条转换结果或整批目录。分组名格式为 `l1_{area}_{common_task_name}_{宽}x{高}_{fps}fps_{views}views`，组内子目录使用原录制 ID。分组优先读取 Argus 正式标注，否则读取结构化供应商标注。`--dry-run` 只在本地打印目标路径。
 
 ```bash
-.venv-depth/bin/python -m humancoin_datasets.upload_data.zhiyujishi.run \
+.venv/bin/python -m humancoin_datasets.upload_data.zhiyujishi.run \
   --batch-dir "$HOME/Documents/智域基石/转换标注_原始" \
-  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/zhiyujishi/zhiyujishi_humancoin/ \
+  --destination ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/ \
   --dry-run
 ```
 
@@ -46,7 +46,7 @@
 .venv/bin/python scripts/zhiyujishi/pipeline.py --batch-id 1 --keep-local --dry-run
 ```
 
-正式运行环境需要智域基石转换依赖、HumanCOIN 加载器、Argus 依赖、FFmpeg 和 KS3 客户端。将 `ZHIYUJISHI_KS3_DESTINATION` 设置为确认后的发布前缀，并沿用终端里的 Argus API 环境变量。
+正式运行环境需要智域基石转换依赖、HumanCOIN 加载器、Argus 依赖、FFmpeg 和 KS3 客户端，并沿用终端里的 Argus API 环境变量。批次流水线默认发布到 `ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/`。可用 `ZHIYUJISHI_KS3_DESTINATION` 覆盖默认路径，显式传入 `--destination` 的优先级最高。
 
 ```bash
 ZHIYUJISHI_PYTHON=/opt/ego/bin/python \

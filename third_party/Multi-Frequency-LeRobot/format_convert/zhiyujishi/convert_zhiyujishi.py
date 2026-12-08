@@ -48,7 +48,7 @@ HANDS = {f"/ab/pose/{side.title()}_Hand": side for side in ("left", "right")}
 HANDS_2D = {f"{topic}_2D": side for topic, side in HANDS.items()}
 RAW_HAND_POINTS = {side: f"observation.raw_hand_{side}_points" for side in HANDS.values()}
 IMU = "/decxin/imu"
-HEAD_POSE = "/ab/slam/pose"
+SLAM_POSE = "/ab/slam/pose"
 
 
 def timestamp_ns(stamp):
@@ -98,7 +98,7 @@ def read_recording(path):
                     raise ValueError(f"Empty H.264 packet on {topic}")
                 videos[CAMERAS[topic]].append((stamp.ToNanoseconds(), packet))
                 continue
-            if topic not in {*CAMERA_INFO, *HANDS, *HANDS_2D, IMU, HEAD_POSE}:
+            if topic not in {*CAMERA_INFO, *HANDS, *HANDS_2D, IMU, SLAM_POSE}:
                 continue
             if channel.message_encoding != "cdr" or schema is None:
                 raise ValueError(f"Expected ROS2 CDR on {topic}")
@@ -124,8 +124,9 @@ def read_recording(path):
             elif topic == IMU:
                 add(MOTION_FEATURES["imu"], vector(value.linear_acceleration, "xyz") + vector(value.angular_velocity, "xyz"),
                     ["ax", "ay", "az", "gx", "gy", "gz"], units=["m/s^2"] * 3 + ["rad/s"] * 3)
-            elif topic == HEAD_POSE:
-                add(MOTION_FEATURES["head_pose"], vector(value.pose.position, "xyz") + vector(value.pose.orientation, "xyzw"),
+            elif topic == SLAM_POSE:
+                add(MOTION_FEATURES["head_left_camera_pose"],
+                    vector(value.pose.position, "xyz") + vector(value.pose.orientation, "xyzw"),
                     ["x", "y", "z", "qx", "qy", "qz", "qw"],
                     coordinate_policy="source SLAM frame; no rectification transform applied")
 
@@ -296,7 +297,7 @@ def write_parquet(root, key, timestamps, values=None, names=()):
 def write_numeric_features(stage, recording, params, left_camera, origin):
     features, stats, reprojection = recording["features"], {}, {}
     streams = recording["streams"]
-    if not all(MOTION_FEATURES[name] in streams for name in ("imu", "head_pose")):
+    if not all(MOTION_FEATURES[name] in streams for name in ("imu", "head_left_camera_pose")):
         raise ValueError("Expected both source IMU and SLAM pose streams")
     for side, key in RAW_HAND_POINTS.items():
         raw_2d = key + "_2d"
@@ -514,7 +515,7 @@ def convert(source, output, *, ffmpeg="ffmpeg", fps=30., task=None, translation_
         pq.write_table(pa.table(dict(timestamp=seconds, frame_index=indices, episode_index=zeros,
                                     index=indices, task_index=zeros)), stage / layout.DEFAULT_INDEX_PATH.format(**EPISODE))
         info = layout.create_empty_dataset_info(fps, {**recording["features"], **layout.DEFAULT_FEATURES},
-                                                master_feature=LEFT_RECTIFIED, robot_type="human_ego")
+                                                master_feature=LEFT_RECTIFIED, robot_type="ego")
         info.update(codebase_version="v2.1", total_episodes=1, total_frames=len(times), total_tasks=1,
                     total_videos=2, splits={"train": "0:1"})
         write_json(stage / "meta/info.json", info)
