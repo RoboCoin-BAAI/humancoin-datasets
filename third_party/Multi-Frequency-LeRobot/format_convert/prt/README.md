@@ -1,0 +1,58 @@
+# PRT chunk 转换
+
+在仓库根目录执行。依赖使用现有的 NumPy、PyArrow、PyAV、OpenCV、PyYAML，以及支持 `libx264` 的 FFmpeg。
+
+```bash
+/opt/ego/bin/python third_party/Multi-Frequency-LeRobot/format_convert/prt/convert_prt.py \
+  --source "$HOME/data/prt/raw/batch_0000001" \
+  --output-dir "$HOME/data/prt_humancoin/batch_0000001" \
+  --ffmpeg /opt/ego/bin/ffmpeg
+```
+
+一个原始 chunk 对应一个独立 HumanCOIN 数据集、一个 episode。批次转换保留 `日期/设备编号/会话/chunk_编号/` 层级，避免不同会话的 `chunk_000` 相互覆盖。`--source` 也接受单条 chunk 或会话目录；单条模式下 `--output-dir` 是该条数据集的最终目录。已有输出拒绝覆盖，单条失败后继续转换其他条目，最终返回非零状态。失败产物保存在输出父目录的 `.名称.partial-*` 下。
+
+## 先生成样例
+
+当前本地样例的前 90 帧约为 3 秒。`--max-frames` 仅用于预览，正式转换去掉该参数。样例已生成左右各 90 帧、2328×1738 的校正视频，基线约 5.99 厘米；HumanCOIN 已成功读取第 0、45、89 帧及全部声明的观测字段。
+
+```bash
+.venv/bin/python third_party/Multi-Frequency-LeRobot/format_convert/prt/convert_prt.py \
+  --source "$HOME/Documents/prt/20260702_230621_JWRZSL/chunk_000" \
+  --output-dir "$HOME/Documents/prt_humancoin_preview/20260702_230621_JWRZSL/chunk_000" \
+  --ffmpeg /usr/bin/ffmpeg \
+  --max-frames 90
+```
+
+## 输入与校正
+
+每条 chunk 需要两路 `vst_left/vst_left_video.mp4`、`vst_right/vst_right_video.mp4`，以及 `chunk_timestamps.json`、`imu/imu_data.jsonl`、`slam/poses.jsonl`、`hand_tracking/hand_keypoints.jsonl`。转换器按 `calibrations/source.json` 中的设备编号和 SHA-256 读取共享标定库中的 XML，并检查文件哈希。旧版下载仍从 chunk 自带的同名设备 XML 读取。
+
+- `vst_left` 对应 XML 的 `rgb-left`，`vst_right` 对应 `rgb-right`。实际视频尺寸必须与 XML 一致，不自动缩放或猜测裁剪。
+- 使用 `FISHEYE_4_PARAMETERS` 的前四个径向系数，通过 OpenCV fisheye 在一次重映射中完成去畸变和立体矫正。保留共同有效区域并调整校正内参。
+- XML `Rig` 按 `p_camera = R_rig @ p_reference + t_rig` 解释，得到 `R_right_left = R_right @ R_left.T` 和 `t_right_left = t_right - R_right_left @ t_left`。该解释通过本地样例图像匹配验证，属于数据验证得到的约定。每条转换前再抽查首、中、末帧的匹配点，纵向误差或视差方向不符时报错。平移以米记录，与 XML 中的基线说明一致。
+- 从 MP4 的 8 字节大端元数据读取纳秒采集时间。样例导出器额外写入一个相差不到 1 微秒的起始时间，只有匹配该模式时跳过首个元数据条目。左右采集时间必须逐帧一致，无法建立对应关系时报错。
+- 传感器 `t` 按微秒读取，并与 chunk 的 XR 时间范围核对。所有 Parquet 时间相对于左目首帧。`--fps` 默认 30，仅控制视频播放速度，不替换采集时间。
+
+## 输出
+
+```text
+chunk_000/
+├── videos/chunk-000/
+│   ├── observation.images.head_left_rectified/episode_000000.mp4
+│   └── observation.images.head_right_rectified/episode_000000.mp4
+├── data/chunk-000/episode_000000/
+│   ├── master_index.parquet
+│   ├── observation.images.head_left_rectified.parquet
+│   ├── observation.images.head_right_rectified.parquet
+│   ├── observation.imu.parquet
+│   ├── observation.head_pose.parquet
+│   └── observation.raw_hand_{left,right}_detected.parquet  # 仅在有检测或关键点时输出
+├── meta/{info.json,episodes.jsonl,tasks.jsonl,episodes_stats.jsonl}
+└── calibrations/rectify_params.yaml
+```
+
+视频目录名、时间索引 Parquet 和 `meta/info.json` 的字段一致，以校正左目为主视频；`codebase_version` 沿用现有转换器约定填写 `v2.1`。`rectify_params.yaml` 保存 `R1/R2/P1/P2/Q`、源尺寸、共同裁剪区域和输出尺寸，以及原始标定的设备编号和 SHA-256。转换结果无需原始 XML 即可读取和做双目重建。
+
+IMU 和 SLAM 以各自采样频率输出，数值、坐标系保持供应商原值；尚未确认其坐标系和单位，不将原始 SLAM 位姿宣称为校正相机位姿。整条记录没有检测且没有关键点时，不输出对应的手部检测标志；存在手部数据时仍输出标志。转换结果不复制音频、原始手部记录和 chunk 时间文件，它们仍保留在下载的 PRT chunk 中。
+
+任务名默认空，可用 `--task` 指定；转换不自动生成动作标注。后续用校正左目做标注。预览只截取视频及传感器输出。
