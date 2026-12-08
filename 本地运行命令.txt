@@ -24,6 +24,19 @@
   --source "$HOME/data/maiqingzhineng/batch_0000001" \
   --output-dir "$HOME/data/maiqingzhineng_humancoin/batch_0000001"
 
+  #检查转换后数据是否能load
+  python -m humancoin_datasets.upload_data.readme_upload.check_load \
+  --dataset "$HOME/data/maiqingzhineng_humancoin/batch_0000001/OE6942960017_260916_062707__D_20260916133444_d2ed0d6a3a1e585e__68c3eb03_stereo_1920x1200-0" \
+  --mode quick
+
+  #数据标注
+  python third_party/argus/review/base/run.py \
+  --data "$HOME/data/maiqingzhineng_humancoin/batch_0000001/OE6942960017_260916_062707__D_20260916133444_d2ed0d6a3a1e585e__68c3eb03_stereo_1920x1200-0/videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4" \
+  --output "$HOME/data/maiqingzhineng_humancoin/batch_0000001/OE6942960017_260916_062707__D_20260916133444_d2ed0d6a3a1e585e__68c3eb03_stereo_1920x1200-0/annotation/episode_000000_structured.json" \
+  --model qwen3.7-plus \
+  --sample-fps 0.5 \
+  --cap 0
+
   # 单批流水线：一条 clip 下载、转化、加载检查、标注、上传后再处理下一条
   python scripts/maiqingzhineng/pipeline.py \
   --batch-id 1 --delete-local
@@ -33,3 +46,71 @@
   nohup python -u scripts/maiqingzhineng/run_batches.py \
   --start-batch 2 --end-batch 200 --workers 4 --jobs 16 --delete-local \
   > "$HOME/logs/maiqingzhineng/pipeline.log" 2>&1 &
+
+gigaai
+
+# 生成清单。每一行是一个 {recording}_{窗口}.mcap，输出目录必须是空的
+python -m humancoin_datasets.download_data.gigaai.inventory \
+  --output-dir "$HOME/data/gigaai/batches" \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+#将整理好的csv，上传回对应ks3的路径下，会自动创建ks3路径下batch_csv文件夹
+python -m humancoin_datasets.upload_data.base.upload_batches \
+  --csv-dir "$HOME/data/gigaai/batches" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/gigaai/ \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+#按 batch 下载
+python -m humancoin_datasets.download_data.gigaai.download \
+  --source ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/gigaai/ \
+  --batch-id 1 \
+  --output-dir "$HOME/data/gigaai" \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+#转化
+python third_party/Multi-Frequency-LeRobot/format_convert/gigaai/convert_gigaai.py \
+  --source "$HOME/data/gigaai/batch_0000001" \
+  --output-dir "$HOME/data/gigaai_humancoin/batch_0000001"
+
+#加载检查
+python -m humancoin_datasets.upload_data.readme_upload.check_load \
+  --dataset "$HOME/data/gigaai_humancoin/019eb623-e8ff-7ea1-9de0-f8f818d59fd9_0143-0213" \
+  --mode quick
+
+#标注
+python third_party/argus/review/base/run.py \
+  --data "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149/videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4" \
+  --output "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149/annotation/episode_000000_structured.json" \
+  --model qwen3.7-plus \
+  --sample-fps 1 \
+  --cap 0
+
+#人脸打码。校验通过后替换原来的 episode_000000.mp4，状态目录不要放进数据目录
+python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
+  --clip "$HOME/data/gigaai_humancoin/batch_0000001/" \
+  --state-dir "$HOME/data/gigaai_privacy_blur_state" \
+  --device cpu \
+  --threads 8
+
+#整批打码。校验通过后替换原来的 episode_000000.mp4，状态目录不要放进数据目录
+python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
+  --root "$HOME/data/gigaai_humancoin" \
+  --start 1 --end 1 \
+  --state-dir "$HOME/data/gigaai_privacy_blur_state" \
+  --device cpu \
+  --threads 8
+
+# 单批流水线：下载、转化（转化时一次编码做人脸打码）、加载检查、标注、上传。标注 --sample-fps 为 1
+python scripts/gigaai/pipeline.py \
+  --batch-id 2 --delete-local \
+  --sample-fps 1 \
+  --blur-device cuda --blur-gpu 0 --blur-threads 2
+
+# 后台按批运行。run_background.sh 里写死了 /opt/ego/bin/python，这台机器用当前 ego 环境直接启动
+mkdir -p "$HOME/logs/gigaai"
+nohup python -u scripts/gigaai/run_batches.py \
+  --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local \
+  > "$HOME/logs/gigaai/pipeline.log" 2>&1 &

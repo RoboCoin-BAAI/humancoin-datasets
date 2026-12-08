@@ -27,3 +27,103 @@
 # 后台按批运行
 bash scripts/maiqingzhineng/run_background.sh \
   --start-batch 2 --end-batch 200 --workers 4 --jobs 16 --delete-local
+
+# 树图清单。每一行是一个 22 位 clip id，输出目录必须是空的
+/opt/ego/bin/python -m humancoin_datasets.download_data.shutu.inventory \
+  --output-dir "$HOME/data/shutu/batches"
+
+# 将整理好的 csv 上传回 KS3，会自动创建 batch_csv
+/opt/ego/bin/python -m humancoin_datasets.upload_data.base.upload_batches \
+  --csv-dir "$HOME/data/shutu/batches" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/shutu/
+
+# 按 batch 下载。每个 clip 目录里自带 hdf5 和 mp4
+/opt/ego/bin/python -m humancoin_datasets.download_data.shutu.download \
+  --source ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/shutu/ \
+  --batch-id 1 \
+  --output-dir "$HOME/data/shutu"
+
+# 转化。输出目录使用同样的 clip id
+/opt/ego/bin/python third_party/Multi-Frequency-LeRobot/format_convert/shutu/convert_shutu.py \
+  --source "$HOME/data/shutu/batch_0000001/--1m0t0rS5qYzqldK9QLOw" \
+  --output-dir "$HOME/data/shutu_humancoin/batch_0000001/1m0t0rS5qYzqldK9QLOw" \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg
+
+# 单批流水线：一条 clip 走完下载、转化、加载检查、标注、上传后再处理下一条
+/opt/ego/bin/python scripts/shutu/pipeline.py \
+  --batch-id 1 --delete-local \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg \
+  --sample-fps 0.5
+
+# 后台按批运行
+bash scripts/shutu/run_background.sh \
+  --start-batch 1 --end-batch 692 --workers 4 --jobs 16 --delete-local
+
+# GigaAI 清单。每一行是一个 {recording}_{窗口}.mcap，输出目录必须是空的
+/opt/ego/bin/python -m humancoin_datasets.download_data.gigaai.inventory \
+  --output-dir "$HOME/data/gigaai/batches"
+
+# 将整理好的 csv 上传回 KS3，会自动创建 batch_csv
+/opt/ego/bin/python -m humancoin_datasets.upload_data.base.upload_batches \
+  --csv-dir "$HOME/data/gigaai/batches" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/gigaai/
+
+# 按 batch 下载。每个 mcap 落到 batch_XXXXXXX/{stem}.mcap
+/opt/ego/bin/python -m humancoin_datasets.download_data.gigaai.download \
+  --source ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/gigaai/ \
+  --batch-id 1 \
+  --output-dir "$HOME/data/gigaai"
+
+# 转化。输出目录使用同样的 {recording}_{窗口} 文件夹名
+/opt/ego/bin/python third_party/Multi-Frequency-LeRobot/format_convert/gigaai/convert_gigaai.py \
+  --source "$HOME/data/gigaai/batch_0000001" \
+  --output-dir "$HOME/data/gigaai_humancoin/batch_0000001" \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg
+
+# 检查转换后数据是否能加载
+/opt/ego/bin/python -m humancoin_datasets.upload_data.readme_upload.check_load \
+  --dataset "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149" \
+  --mode quick
+
+# 标注。采样每秒 1 帧
+/opt/ego/bin/python third_party/argus/review/base/run.py \
+  --data "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149/videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4" \
+  --output "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149/annotation/episode_000000_structured.json" \
+  --model qwen3.7-plus \
+  --sample-fps 1 \
+  --cap 0
+
+# 一条片段打码。--clip 必须是片段目录，不能写成 batch_0000001
+# 校验通过后替换左右目 episode_000000.mp4。下沿没有稳定人脸区域时不替换，该目报错退出
+# 状态目录不要放进数据目录
+CUDA_VISIBLE_DEVICES=0 /opt/ego/bin/python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
+  --clip "$HOME/data/gigaai_humancoin/batch_0000001/019d522e-e76d-706c-b30b-07db63d746b5_2125-2149" \
+  --state-dir "$HOME/data/gigaai_privacy_blur_state" \
+  --device cuda \
+  --threads 2
+
+# 整批打码。--root 是 batch_XXXXXXX 的上一级
+CUDA_VISIBLE_DEVICES=0 /opt/ego/bin/python -m humancoin_datasets.video_privacy_blur.gigaai_mask \
+  --root "$HOME/data/gigaai_humancoin" \
+  --start 1 --end 1 \
+  --state-dir "$HOME/data/gigaai_privacy_blur_state" \
+  --device cuda \
+  --threads 2
+
+# 单批流水线：下载、转化（转化时一次编码做人脸打码）、加载检查、标注、上传。打码失败的片段不上传
+/opt/ego/bin/python scripts/gigaai/pipeline.py \
+  --batch-id 1 --delete-local \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg \
+  --sample-fps 1 \
+  --blur-device cuda --blur-gpu 0 --blur-threads 2
+
+# 后台按批运行。本地已有 batch_0000001.csv 到 batch_0000504.csv
+bash scripts/gigaai/run_background.sh \
+  --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg \
+  --blur-device cuda --blur-gpu 0 --blur-threads 2
