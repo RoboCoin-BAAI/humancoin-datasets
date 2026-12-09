@@ -17,6 +17,8 @@
 
 `calibrations/rectify_params.yaml` 保存 `R1/R2/P1/P2/Q`、裁切区域和输出分辨率。`calibrations/dataset_manifest.json` 保存左右目校正内参 `fx/fy/cx/cy`、以米为单位的基线、源外参方向、视频路径及字段名。`calibrations/source_camera_calibration.json` 保存 MCAP 原始标定附件。
 
+源标定含 IMU 到左目的外参时，转换生成 `calibrations/camera_imu-camchain-imucam.yaml`。`cam0` 和 `cam1` 的 `T_cam_imu` 将 IMU 坐标变换到各自校正后的光学坐标，下游可直接使用。`cam1.T_cn_cnm1` 将校正左目坐标变换到校正右目坐标。内参与分辨率对应裁切后的双目视频。两路视频使用同一帧时间，源标定提供的 `cam0` 到 `imu0` 时间偏移写到两路的 `timeshift_cam_imu`。
+
 双手 3D 点在校正前通过源左图的 2D 点验证坐标约定。`observation.raw_hand_left_points` 和 `observation.raw_hand_right_points` 的 `raw_` 标识供应商手点，两者均使用矫正左目坐标，2D 点可用 `P1` 得到。原始 `/ab/slam/pose` 保存为 `observation.head_left_camera_pose.parquet`，记录供应商校正左目在 SLAM 世界坐标系中的位姿。IMU 和位姿均保留原始采样时间与坐标系。
 
 与京东的文件布局一致，供应商标注整理后写入 `annotation/raw_episode_000000_structured.json`。文件保留有效片段的动作描述、物品名、手别和原始动作词，并记录源 `annotation.json` 的路径和 SHA256。完整原文件保存在源录制目录。有效时间区间与视频时间范围取交集。任务描述来自源标注或 `--task`，缺失时留空，同时写入 `meta/tasks.jsonl` 和 `meta/episodes.jsonl`。
