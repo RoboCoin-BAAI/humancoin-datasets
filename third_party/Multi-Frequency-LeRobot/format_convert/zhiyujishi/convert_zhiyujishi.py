@@ -29,9 +29,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parents[1]))
 
 from format_convert.field_naming import HAND_LANDMARK_NAMES, MOTION_FEATURES, image_feature
 from format_convert.jianzhi.convert_jianzhi_mcap import DynamicProtobufDecoder
+from humancoin_datasets.common.zhiyujishi_crop import center_crop, crop_calibration
 
 layout_spec = importlib.util.spec_from_file_location("zhiyujishi_layout", ROOT / "src/mf_lerobot/utils.py")
 layout = importlib.util.module_from_spec(layout_spec)
@@ -204,13 +206,14 @@ def stereo_geometry(attachment, camera_info):
         raise ValueError("Expected a contiguous common valid crop across the full image width")
     top = int(rows[0])
     bottom = top + len(rows) - len(rows) % 2
-    p1[1, 2] -= top
-    p2[1, 2] -= top
-    q[1, 3] += top
-    maps = [cv2.convertMaps(x[top:bottom], y[top:bottom], cv2.CV_16SC2) for x, y in maps]
     params = dict(R1=r1.tolist(), R2=r2.tolist(), P1=p1.tolist(), P2=p2.tolist(), Q=q.tolist(),
-                  left_to_right=transform.tolist(), crop_roi=[0, top, width, bottom],
-                  resolution=[width, bottom - top], balance=0.0)
+                  left_to_right=transform.tolist(), crop_roi=[0, 0, width, height],
+                  resolution=list(size), balance=0.0)
+    x_offset, y_offset = center_crop(width, bottom - top)
+    crop_calibration(params, x_offset, top + y_offset)
+    left, top, right, bottom = params["crop_roi"]
+    maps = [cv2.convertMaps(x[top:bottom, left:right], y[top:bottom, left:right], cv2.CV_16SC2)
+            for x, y in maps]
     return params, maps, (k1, d1, size)
 
 

@@ -82,7 +82,7 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
     ids = ("186460", "186461")
     sources = {name: pipeline.SOURCE + f"场景/任务/jysc007/{name}/" for name in ids}
     destination = "ks3://test-bucket/publish/"
-    group = destination + "l1_study_room_organize_task_1920x1180_30fps_2views/"
+    group = destination + "l1_study_room_organize_task_1600x900_30fps_2views/"
     targets = {name: group + f"l1_study_room_organize_desk-{name}/" for name in ids}
     final_csv = destination + f"final_batch_csv/{batch}.csv"
     csv_root = tmp_path / "batches"
@@ -147,7 +147,7 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
             assert "--translation-model" not in command
             meta = dataset / "meta"
             meta.mkdir(parents=True)
-            features = {key: {"dtype": "video", "shape": [1180, 1920, 3], "fps": 30}
+            features = {key: {"dtype": "video", "shape": [900, 1600, 3], "fps": 30}
                         for key in pipeline.STEREO_KEYS}
             (meta / "info.json").write_text(json.dumps(dict(features=features)))
             raw_json = raw_root / batch / name / "annotation.json"

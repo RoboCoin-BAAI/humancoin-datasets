@@ -13,7 +13,7 @@
 
 `--ffmpeg` 指定支持 `libx264` 的编码器，默认从 `PATH` 查找 `ffmpeg`。Python 依赖见 `requirements.txt`。`--task` 可覆盖任务名，`--fps` 默认为 30，仅指定 MP4 播放帧率。采集时间相对于左目首帧写入 Parquet。
 
-从 MCAP 的 `calibration.json` 取 `cam0 → cam1` 外参，并与左右 `CameraInfo` 核对鱼眼内参。左右目在同一次重映射中完成去畸变和立体矫正，随后裁切到两路共用的有效区域。视频目录、时间索引 Parquet 和 `meta/info.json` 统一使用 `observation.images.head_left_rectified` 和 `observation.images.head_right_rectified`，以左目为主流。
+从 MCAP 的 `calibration.json` 取 `cam0 → cam1` 外参，并与左右 `CameraInfo` 核对鱼眼内参。左右目在同一次重映射中完成去畸变和立体矫正，再从共同有效区域居中裁切到 **1600×900**，保留原像素比例。视频目录、时间索引 Parquet 和 `meta/info.json` 统一使用 `observation.images.head_left_rectified` 和 `observation.images.head_right_rectified`，以左目为主流。
 
 `calibrations/rectify_params.yaml` 保存 `R1/R2/P1/P2/Q`、裁切区域和输出分辨率。`calibrations/dataset_manifest.json` 保存左右目校正内参 `fx/fy/cx/cy`、以米为单位的基线、源外参方向、视频路径及字段名。`calibrations/source_camera_calibration.json` 保存 MCAP 原始标定附件。
 
@@ -43,6 +43,18 @@
 暂停批次流水线后，可在仓库根目录运行 `/opt/ego/bin/python -m scripts.zhiyujishi.migrate_upload_names` 预览已上传录制的改名。带 `--apply` 时，先在 KS3 内复制并核对对象大小和 ETag，再更新已有的 `final_batch_csv`，最后移除旧键。续跑会将已迁移录制的上传回执更新到新路径。
 
 已上传的录制可在开发机用 `/opt/ego/bin/python -m scripts.zhiyujishi.backfill_imucam --recording-id 186463` 验证单条标定。加 `--apply` 后，读取每条录制已有的两份标定文件，只上传缺失的 `camera_imu-camchain-imucam.yaml` 并回读校验。省略 `--recording-id` 处理整个发布前缀。
+
+旧版转换结果可以直接裁切，并保留现有标注、时间索引和 3D 数据。以下命令使用居中的同一窗口处理双目，也会同步更新视频元数据、投影矩阵和校正后的相机内参。原本地数据集保存在同目录的隐藏备份中。
+
+```bash
+/opt/ego/bin/python -m scripts.zhiyujishi.crop_existing /path/to/converted/186463 --ffmpeg /opt/ego/bin/ffmpeg
+```
+
+暂停写入该 KS3 前缀的批处理后，用以下命令查看旧版数据的迁移目标。加 `--apply` 会上传并验证新数据，成功项可续跑复用。全量运行加 `--apply --cutover` 会在复核所有新路径后更新批次 CSV，再移除旧对象。新分组示例为 `l1_study_room_pack_task_1600x900_30fps_2views/l1_study_room_pack_box-186463/`。流水线续跑时使用已验证的新路径和上传回执。
+
+```bash
+/opt/ego/bin/python -m scripts.zhiyujishi.migrate_resolution --ffmpeg /opt/ego/bin/ffmpeg
+```
 
 ## 批次流水线
 

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sys
 
+from humancoin_datasets.common.zhiyujishi_crop import RESOLUTION
 from humancoin_datasets.upload_data.base.publication import is_group_label, publication_group
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
 from humancoin_datasets.upload_data.readme_upload._common import repo_id_for
@@ -17,6 +18,17 @@ RAW_ANNOTATION = "annotation/raw_episode_000000_structured.json"
 FINAL_ANNOTATION = "annotation/episode_000000_structured.json"
 IMUCAM_PATH = "calibrations/camera_imu-camchain-imucam.yaml"
 DESTINATION = "ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/"
+OLD_GROUP = re.compile(r"l1_[a-z0-9_]+_1920x(?:1168|1180)_[^/]+")
+
+
+def resolution_receipt_uri(root, recording_id):
+    return f"{root}resolution_1600x900/{recording_id}.json"
+
+
+def resized_group(group):
+    task, _, fps, views = group.rsplit("_", 3)
+    width, height = RESOLUTION
+    return f"{task}_{width}x{height}_{fps}_{views}"
 
 
 def read_metadata(path):
@@ -75,6 +87,9 @@ def plan(batch, destination):
         if sample.is_symlink():
             raise ValueError(f"Dataset must not be a symlink: {sample}")
         info = read_metadata(sample / "meta/info.json")
+        for key in STEREO_KEYS:
+            if info.get("features", {}).get(key, {}).get("shape") != [RESOLUTION[1], RESOLUTION[0], 3]:
+                raise ValueError(f"Expected 1600x900 stereo for upload: {sample}")
         raw_path = sample / RAW_ANNOTATION
         recording_id = source_recording_id(read_metadata(raw_path), raw_path)
         labels = read_metadata(sample / FINAL_ANNOTATION)

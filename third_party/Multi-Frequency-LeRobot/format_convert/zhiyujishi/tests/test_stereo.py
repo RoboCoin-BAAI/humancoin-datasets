@@ -14,15 +14,15 @@ from format_convert.zhiyujishi.convert_zhiyujishi import rectify_hand, stereo_ge
 
 
 def test_stereo_geometry_and_hand_projection():
-    size = (640, 480)
-    k = np.array([[340., 0., 319.5], [0., 340., 239.5], [0., 0., 1.]])
+    size = (1920, 1200)
+    k = np.array([[1020., 0., 959.5], [0., 1020., 599.5], [0., 0., 1.]])
     d = np.array([.03, -.01, 0., 0.])
     r, _ = cv2.Rodrigues(np.array([.001, .013, -.001]))
     transform = np.eye(4)
     transform[:3, :3] = r
     transform[:3, 3] = [-.06, -.0003, .0014]
     intrinsics = dict(camera_model="pinhole", distortion_model="equidistant",
-                      distortion_coefficients=d.tolist(), parameters=dict(fx=340., fy=340., cx=319.5, cy=239.5))
+                      distortion_coefficients=d.tolist(), parameters=dict(fx=1020., fy=1020., cx=959.5, cy=599.5))
     attachment = json.dumps(dict(cameras=[dict(id=f"cam{i}", resolution=list(size), intrinsics=intrinsics)
                                           for i in range(2)],
                                  extrinsics=dict(convention="p_to = R * p_from + t", transforms=[
@@ -31,6 +31,7 @@ def test_stereo_geometry_and_hand_projection():
                     distortion_model="equidistant", k=k.ravel().tolist(), d=d.tolist()))]
                    for i, side in enumerate(("left", "right"))}
     params, maps, left_camera = stereo_geometry(attachment, camera_info)
+    assert params["resolution"] == [1600, 900]
     baseline = -params["P2"][0][3] / params["P2"][0][0]
     assert baseline == pytest.approx(np.linalg.norm(transform[:3, 3]))
     assert all(m[0].shape[:2] == tuple(params["resolution"][::-1]) for m in maps)
@@ -42,6 +43,10 @@ def test_stereo_geometry_and_hand_projection():
     np.testing.assert_allclose(rotated.reshape(-1, 3), xyz @ np.array(params["R1"]).T)
     homogeneous = rotated.reshape(-1, 3) @ np.array(params["P1"])[:, :3].T
     np.testing.assert_allclose(homogeneous[:, :2] / homogeneous[:, 2:], expected.reshape(-1, 2), atol=1e-6)
+    right = rotated.reshape(-1, 3) @ np.array(params["P2"])[:, :3].T + np.array(params["P2"])[:, 3]
+    disparity = (homogeneous[:, 0] - right[:, 0]) / homogeneous[:, 2]
+    reconstructed = np.column_stack((expected.reshape(-1, 2), disparity, np.ones(len(disparity)))) @ np.array(params["Q"]).T
+    np.testing.assert_allclose(reconstructed[:, :3] / reconstructed[:, 3:], rotated.reshape(-1, 3))
     assert error < 1e-6
     with pytest.raises(ValueError, match="does not match left-image projection"):
         rectify_hand([(100, xyz.ravel())], [(100, measured.ravel() + 10)], pixel_spec, left_camera, params)

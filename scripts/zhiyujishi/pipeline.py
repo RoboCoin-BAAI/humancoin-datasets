@@ -16,6 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(REPO))
 
 from humancoin_datasets.common.processes import run_logged_command
+from humancoin_datasets.common.zhiyujishi_crop import RESOLUTION
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.base.run import read_batch
 from humancoin_datasets.download_data.downloader import KS3Downloader, session_source
@@ -24,7 +25,8 @@ from humancoin_datasets.upload_data.base.cleanup import cleanup
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.zhiyujishi.run import (
-    DESTINATION, FINAL_ANNOTATION, IMUCAM_PATH, RAW_ANNOTATION, STEREO_KEYS, plan as upload_plan, read_metadata,
+    DESTINATION, FINAL_ANNOTATION, IMUCAM_PATH, OLD_GROUP, RAW_ANNOTATION, STEREO_KEYS,
+    plan as upload_plan, read_metadata, resized_group, resolution_receipt_uri,
 )
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
@@ -67,6 +69,35 @@ def load_batch_sources(csv_path, client):
 
 def migrated_upload(receipt, name, client):
     old_uri = receipt["destination_uri"]
+    root, group, dataset = old_uri.rstrip("/").rsplit("/", 2)
+    if OLD_GROUP.fullmatch(group):
+        root += "/"
+        marker = resolution_receipt_uri(root, name)
+        if not any(item["uri"] == marker for item in client.objects(marker)):
+            raise ValueError(f"Upload still requires 1600x900 migration: {old_uri}")
+        with TemporaryDirectory() as work:
+            local = Path(work) / "receipt.json"
+            client.copy(marker, str(local))
+            migrated = read_metadata(local)
+        if "upload" not in migrated:
+            raise ValueError(f"1600x900 migration has not finished: {old_uri}")
+        old_sizes = {path: value[0] for path, value in migrated["source_objects"].items()}
+        migrated_uri = migrated["source_uri"]
+        upload = migrated["upload"]
+        target = upload["destination_uri"]
+        destination_group = resized_group(group)
+        if (not migrated_uri.startswith(root + group + "/")
+                or not migrated_uri.endswith(f"-{name}/")
+                or (dataset != name and migrated_uri != old_uri)
+                or any(old_sizes.get(path) != size for path, size in receipt["file_sizes"].items())
+                or target != root + destination_group + "/" + migrated_uri.rstrip("/").rsplit("/", 1)[1] + "/"):
+            raise ValueError(f"1600x900 migration receipt does not match the previous upload: {old_uri}")
+        objects = {item["uri"].removeprefix(target): [item["size"], item["etag"]]
+                   for item in client.objects(target) if item["uri"].startswith(target) and not item["uri"].endswith("/")}
+        if (objects != migrated["target_objects"]
+                or {path: value[0] for path, value in objects.items()} != upload["file_sizes"]):
+            raise ValueError(f"1600x900 publication differs from its receipt: {target}")
+        return upload
     if not old_uri.endswith(f"/{name}/"):
         return receipt
     group = old_uri.removesuffix(f"{name}/")
@@ -111,6 +142,11 @@ def process_recording(source, name, batch, args, client, report):
     if "upload" in record:
         receipt = migrated_upload(record["upload"], name, client)
         if receipt != record["upload"]:
+            group = record["upload"]["destination_uri"].rstrip("/").rsplit("/", 2)[-2]
+            if OLD_GROUP.fullmatch(group) and converted.is_dir():
+                from scripts.zhiyujishi.crop_existing import migrate_local
+
+                migrate_local(converted, args.ffmpeg)
             record["upload"] = receipt
             atomic_json(record_path, record)
         print(f"{name}: reusing verified upload", flush=True)
@@ -136,6 +172,13 @@ def process_recording(source, name, batch, args, client, report):
             raise ValueError(f"Converted supplier annotation does not match the download: {converted}")
 
         stage = "load"
+        info = read_metadata(converted / "meta/info.json")
+        if any(info["features"][key]["shape"] != [RESOLUTION[1], RESOLUTION[0], 3] for key in STEREO_KEYS):
+            from scripts.zhiyujishi.crop_existing import migrate_local
+
+            if migrate_local(converted, args.ffmpeg):
+                record["load_checked"] = True
+                atomic_json(record_path, record)
         if not record.get("load_checked"):
             run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
                                 "--dataset", str(converted), "--mode", "sampled"],
