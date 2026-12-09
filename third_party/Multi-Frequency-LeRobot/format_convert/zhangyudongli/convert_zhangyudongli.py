@@ -85,7 +85,8 @@ def rectify_calibration(raw):
     focal = float(np.mean([k[i, i] for k in matrices for i in (0, 1)]))
     output_size = (1200, 900)
     cx = (output_size[0] - 1) / 2
-    cy = (562 - 1) / 2 + 90  # Preserve the previous vertical offset from the viewport center.
+    # Keep the upper edge of the 1000x800 rectification and extend only below it.
+    cy = (562 - 1) / 2 + 40
     tx = p2[0, 3] / p1[0, 0]
     p1 = np.array([[focal, 0, cx, 0], [0, focal, cy, 0], [0, 0, 1, 0]])
     p2 = p1.copy()
