@@ -135,3 +135,26 @@ bash scripts/gigaai/run_background.sh \
   --start-batch 1 --end-batch 504 --workers 4 --sample-fps 1 --delete-local --retry-once \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg
+
+# 奇鱼希音裸手清单。按 evidence 单元级筛选结果（bare_hand_units.json）入表；手套日/单元与无 evidence 不进表。输出目录必须是空的
+/opt/ego/bin/python -m humancoin_datasets.download_data.qiyuxiyin.inventory \
+  --hand-screen "$HOME/data/qiyuxiyin/hand_screen/bare_hand_units.json" \
+  --output-dir "$HOME/data/qiyuxiyin/batches_barehand"
+
+# 将整理好的 csv 上传回 KS3，会自动创建 batch_csv（旧手套混入的 csv 需先删再传）
+/opt/ego/bin/python -m humancoin_datasets.upload_data.base.upload_batches \
+  --csv-dir "$HOME/data/qiyuxiyin/batches_barehand" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/qiyuxiyin/
+
+# 按 batch 下载。单元目录落到 batch_XXXXXXX/{unit_id}/，pilot tar 落到 batch_XXXXXXX/{session}/
+/opt/ego/bin/python -m humancoin_datasets.download_data.qiyuxiyin.download \
+  --source ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/qiyuxiyin/ \
+  --batch-id 1 \
+  --output-dir "$HOME/data/qiyuxiyin"
+
+# 转化。source 是一个 batch，或其中一条已下载的单元。分卷解到该单元的 dataset/，已经解开的直接用。一个 episode 一个输出目录
+/opt/ego/bin/python third_party/Multi-Frequency-LeRobot/format_convert/qiyuxiyin/convert_qiyuxiyin.py \
+  --source "$HOME/data/qiyuxiyin/batch_0000001" \
+  --output-dir "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg

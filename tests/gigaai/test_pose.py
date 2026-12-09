@@ -39,14 +39,23 @@ def test_rectify_params_store_the_rigid_head_extrinsic(tmp_path):
         "P1": np.array([[2, 0, 1, 0], [0, 2, 1, 0], [0, 0, 1, 0]], dtype=float),
         "P2": np.array([[2, 0, 1, -0.12], [0, 2, 1, 0], [0, 0, 1, 0]], dtype=float),
     }
+    imu = dict(
+        quaternion_order="xyzw", coordinate_frame="cam_left", child_frame="imu",
+        transform="p_cam_left = T @ p_imu",
+        source_feature="/calibration/imu t_cam0_imu", translation_unit="m",
+        parent_frame="cam0", source_child_frame="imu0",
+        x=0.031, y=0.0, z=-0.016, qx=0.0, qy=0.0, qz=0.0, qw=1.0,
+        matrix=[[1, 0, 0, 0.031], [0, 1, 0, 0], [0, 0, 1, -0.016], [0, 0, 0, 1]])
     _, geometry, rectify = calibration_documents(
         "clip", tmp_path, {"left": camera, "right": dict(camera)}, params, (4, 4), (0, 0, 4, 4),
-        2, 30.0, [0.03, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+        2, 30.0, [0.03, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], imu_extrinsic=imu)
     stored = rectify["head_to_cam_left"]
     assert stored["transform"] == geometry["head_to_cam_left"]["transform"]
     assert stored["x"] == pytest.approx(0.03)
     assert stored["matrix"][0][3] == pytest.approx(0.03)
     assert geometry["raw_hand_points_frame"] == "rectified left camera"
+    assert geometry["imu_to_cam_left"]["x"] == pytest.approx(0.031)
+    assert rectify["imu_to_cam_left"]["matrix"][0][3] == pytest.approx(0.031)
 
 
 def test_rig_poses_reject_a_changing_head_extrinsic():

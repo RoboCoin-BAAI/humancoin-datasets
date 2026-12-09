@@ -12,7 +12,8 @@ that frame's rectified left camera. An invalid hand keeps a zero placeholder
 so the timeline stays aligned with the video. IMU samples stay on their own
 clock and are written as ``observation.imu``. The supplier world poses are
 saved as ``observation.head_pose`` and ``observation.head_left_camera_pose``.
-The rigid head-to-left-camera transform is written once in
+The rigid head-to-left-camera transform and the IMU-to-left-camera extrinsic
+(``t_cam0_imu`` from ``/calibration/imu``) are written once in
 ``calibrations/source_geometry.json``. Stereo calibration uses
 ``calibrations/dataset_manifest.json`` and ``calibrations/rectify_params.yaml``.
 ``meta/tasks.jsonl`` keeps one empty task. Scene and task labels stay in
@@ -69,6 +70,7 @@ CAM_LEFT_POSE = "observation.head_left_camera_pose"
 POINT_NAMES = [f"{joint}_{axis}" for joint in HAND_LANDMARK_NAMES for axis in ("x", "y", "z")]
 IMU_NAMES = ["ax", "ay", "az", "gx", "gy", "gz"]
 IMU_TOPIC = "/imu"
+IMU_CALIBRATION_TOPIC = "/calibration/imu"
 
 
 def write_json(path, value):
@@ -216,6 +218,41 @@ def imu_sample(decoded, log_time):
     return log_time / 1e9, values
 
 
+def imu_to_cam_left(decoded):
+    """Rigid IMU-to-left-camera extrinsic from ``/calibration/imu`` ``t_cam0_imu``.
+
+    Supplier frames are ``parent=cam0`` and ``child=imu0``, so a point in the IMU
+    frame maps into the left camera as ``p_cam0 = T @ p_imu``.
+    """
+    transform = decoded.get("t_cam0_imu")
+    if not isinstance(transform, dict):
+        raise ValueError("IMU calibration is missing t_cam0_imu")
+    parent = transform.get("parent_frame")
+    child = transform.get("child_frame")
+    if parent != "cam0" or child != "imu0":
+        raise ValueError(f"Unexpected IMU extrinsic frames: {parent} -> {child}")
+    pose = transform.get("pose") or {}
+    position = pose.get("position_m") or {}
+    orientation = pose.get("orientation") or {}
+    if not all(axis in position for axis in "xyz") or not all(axis in orientation for axis in "xyzw"):
+        raise ValueError("IMU extrinsic pose is incomplete")
+    values = np.asarray(
+        [float(position[axis]) for axis in "xyz"] + quat_xyzw(orientation), dtype=np.float64)
+    if not np.isfinite(values).all():
+        raise ValueError("IMU extrinsic pose is not finite")
+    matrix = pose_to_matrix(values)
+    return dict(
+        quaternion_order="xyzw", coordinate_frame="cam_left", child_frame="imu",
+        transform="p_cam_left = T @ p_imu",
+        source_feature="/calibration/imu t_cam0_imu", translation_unit="m",
+        parent_frame=parent, source_child_frame=child,
+        imu_id=decoded.get("imu_id"), rate_hz=decoded.get("rate_hz"),
+        time_offset_ns=decoded.get("time_offset_ns"),
+        calibration_source=decoded.get("calibration_source"),
+        **{name: float(value) for name, value in zip(POSE_NAMES, values)},
+        matrix=matrix.tolist())
+
+
 def load_imu(path):
     """Read ``/imu`` without decoding the video."""
     decoder = DynamicProtobufDecoder()
@@ -258,17 +295,21 @@ def load_episode(path):
     cameras = {}
     stereo = {}
     imu = []
+    imu_extrinsics = []
     meta = None
     with Path(path).open("rb") as stream:
         from mcap.reader import make_reader
         for schema, channel, message in make_reader(stream).iter_messages():
             topic = channel.topic
             if topic not in set(CAMERA_TOPICS.values()) | set(INFO_TOPICS.values()) | set(HAND_TOPICS.values()) | {
-                    "/tf", "/episode/meta", IMU_TOPIC}:
+                    "/tf", "/episode/meta", IMU_TOPIC, IMU_CALIBRATION_TOPIC}:
                 continue
             decoded = decoder.decode(schema, message.data)
             if topic == IMU_TOPIC:
                 imu.append(imu_sample(decoded, message.log_time))
+                continue
+            if topic == IMU_CALIBRATION_TOPIC:
+                imu_extrinsics.append(imu_to_cam_left(decoded))
                 continue
             index = frame_index(message.log_time) if topic != "/episode/meta" and topic not in INFO_TOPICS.values() else None
             if topic == "/episode/meta":
@@ -298,7 +339,17 @@ def load_episode(path):
         raise ValueError(f"Expected 30 fps, got {meta.get('fps')}")
     if count < 2:
         raise ValueError("Episode has too few frames")
-    return meta, count, videos, hands, head, cameras, stereo, imu_table(imu)
+    imu_table_values = imu_table(imu)
+    if imu_table_values is not None and not imu_extrinsics:
+        raise ValueError(f"IMU samples are present but {IMU_CALIBRATION_TOPIC} is missing")
+    if not imu_extrinsics:
+        imu_extrinsic = None
+    else:
+        imu_extrinsic = imu_extrinsics[0]
+        for item in imu_extrinsics[1:]:
+            if not np.allclose(item["matrix"], imu_extrinsic["matrix"], atol=1e-8):
+                raise ValueError("IMU to left-camera extrinsic changes within the episode")
+    return meta, count, videos, hands, head, cameras, stereo, imu_table_values, imu_extrinsic
 
 
 def assemble(meta, count, videos, hands, head, cameras, stereo):
@@ -464,8 +515,8 @@ def source_matrix(camera):
 
 
 def calibration_documents(dataset_name, dataset_dir, cameras, params, size, roi, frame_count, fps, head_pose,
-                          left_to_right=None):
-    """L1/Jingdong calibration files. The head extrinsic is one rigid pose."""
+                          left_to_right=None, imu_extrinsic=None):
+    """L1/Jingdong calibration files. Head and IMU extrinsics are rigid poses."""
     head_pose = np.asarray(head_pose, dtype=np.float64).reshape(-1, 7)[0]
     projection = np.asarray(params["P2"], dtype=np.float64)
     baseline = float(-projection[0, 3] / projection[0, 0])
@@ -498,6 +549,12 @@ def calibration_documents(dataset_name, dataset_dir, cameras, params, size, roi,
         raw_hand_points_frame="rectified left camera")
     head_to_cam_left = dict(geometry["head_to_cam_left"])
     head_to_cam_left["matrix"] = pose_to_matrix(head_pose).tolist()
+    if imu_extrinsic is not None:
+        geometry["imu_to_cam_left"] = {
+            key: value for key, value in imu_extrinsic.items() if key != "matrix"}
+        imu_to_cam = dict(imu_extrinsic)
+    else:
+        imu_to_cam = None
     rectify = dict(
         R1=np.asarray(params["R1"]).tolist(), R2=np.asarray(params["R2"]).tolist(),
         P1=np.asarray(params["P1"]).tolist(), P2=np.asarray(params["P2"]).tolist(),
@@ -512,6 +569,8 @@ def calibration_documents(dataset_name, dataset_dir, cameras, params, size, roi,
     if left_to_right is not None:
         rectify["left_to_right"] = np.asarray(left_to_right, dtype=np.float64).tolist()
     rectify["head_to_cam_left"] = head_to_cam_left
+    if imu_to_cam is not None:
+        rectify["imu_to_cam_left"] = imu_to_cam
     return manifest, geometry, rectify
 
 
@@ -551,7 +610,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
     source, output = Path(source).resolve(), Path(output).resolve()
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
-    meta, count, videos, hands, head, cameras, stereo, imu = load_episode(source)
+    meta, count, videos, hands, head, cameras, stereo, imu, imu_extrinsic = load_episode(source)
     recording = assemble(meta, count, videos, hands, head, cameras, stereo)
     maps, params, size, roi, sources = rectify_geometry(recording["cameras"], recording["extrinsics"])
     rotation = params["R1"]
@@ -637,7 +696,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
         stored = {side: rectified_camera(params, side, sources[side], size) for side in ("left", "right")}
         manifest, geometry, rectify = calibration_documents(
             output.name, output, stored, params, size, roi, count, FPS, recording["head_extrinsic"],
-            left_to_right=np.linalg.inv(recording["extrinsics"]))
+            left_to_right=np.linalg.inv(recording["extrinsics"]), imu_extrinsic=imu_extrinsic)
         write_json(stage / "calibrations/dataset_manifest.json", manifest)
         write_json(stage / "calibrations/source_geometry.json", geometry)
         write_json(stage / "calibrations/rectify_params.yaml", rectify)
