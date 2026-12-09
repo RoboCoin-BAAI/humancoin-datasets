@@ -35,7 +35,7 @@ def video_properties(path):
 def crop_command(ffmpeg, input_args, output, x, y):
     width, height = RESOLUTION
     return [ffmpeg, "-nostdin", "-v", "error", *input_args, "-map", "0:v:0",
-            "-vf", f"crop={width}:{height}:{x}:{y},setsar=1", "-vsync", "0",
+            "-vf", f"crop={width}:{height}:{x}:{y},setsar=1",
             "-an", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast",
             "-crf", "18", "-bf", "0", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output)]
 
