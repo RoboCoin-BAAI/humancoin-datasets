@@ -42,6 +42,8 @@
 
 暂停批次流水线后，可在仓库根目录运行 `/opt/ego/bin/python -m scripts.zhiyujishi.migrate_upload_names` 预览已上传录制的改名。带 `--apply` 时，先在 KS3 内复制并核对对象大小和 ETag，再更新已有的 `final_batch_csv`，最后移除旧键。续跑会将已迁移录制的上传回执更新到新路径。
 
+已上传的录制可在开发机用 `/opt/ego/bin/python -m scripts.zhiyujishi.backfill_imucam --recording-id 186463` 验证单条标定。加 `--apply` 后，读取每条录制已有的两份标定文件，只上传缺失的 `camera_imu-camchain-imucam.yaml` 并回读校验。省略 `--recording-id` 处理整个发布前缀。
+
 ## 批次流水线
 
 批次流水线默认在 `~/data/zhiyujishi/batches/` 查找清单，`--csv-root` 可指定其他缓存目录。正式运行时，缺失的清单会从 `ks3://baai-eai-pwm/archebase_1000/batch_csv/` 下载，校验后存入缓存目录。可用 `--batch-csv` 指定已有的本地清单，或使用 `--start-batch` 和 `--end-batch` 处理包含首尾的连续批次。下面的 `--dry-run` 只读取本地清单。

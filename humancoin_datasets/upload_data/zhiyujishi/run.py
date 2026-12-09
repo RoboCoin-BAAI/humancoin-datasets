@@ -15,6 +15,7 @@ from humancoin_datasets.upload_data.readme_upload.check_load import validate_dat
 STEREO_KEYS = ("observation.images.head_left_rectified", "observation.images.head_right_rectified")
 RAW_ANNOTATION = "annotation/raw_episode_000000_structured.json"
 FINAL_ANNOTATION = "annotation/episode_000000_structured.json"
+IMUCAM_PATH = "calibrations/camera_imu-camchain-imucam.yaml"
 DESTINATION = "ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/"
 
 

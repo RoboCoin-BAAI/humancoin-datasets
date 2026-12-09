@@ -24,7 +24,7 @@ from humancoin_datasets.upload_data.base.cleanup import cleanup
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.zhiyujishi.run import (
-    DESTINATION, FINAL_ANNOTATION, RAW_ANNOTATION, STEREO_KEYS, plan as upload_plan, read_metadata,
+    DESTINATION, FINAL_ANNOTATION, IMUCAM_PATH, RAW_ANNOTATION, STEREO_KEYS, plan as upload_plan, read_metadata,
 )
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
@@ -78,6 +78,9 @@ def migrated_upload(receipt, name, client):
         if (renamed or dataset == name) and path and not path.endswith("/"):
             candidates.setdefault(dataset, {})[path] = item["size"]
     expected = receipt["file_sizes"]
+    if IMUCAM_PATH not in expected:
+        for files in candidates.values():
+            files.pop(IMUCAM_PATH, None)
     legacy = candidates.pop(name, {})
     targets = [group + dataset + "/" for dataset, files in candidates.items() if files == expected]
     if not targets and expected and legacy == expected:

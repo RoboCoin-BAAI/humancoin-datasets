@@ -186,6 +186,7 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
     old_record = json.loads(record_path.read_text())
     old_record["upload"]["destination_uri"] = group + f"{ids[0]}/"
     record_path.write_text(json.dumps(old_record))
+    objects[targets[ids[0]] + pipeline.IMUCAM_PATH] = b"backfilled calibration"
     failure = json.loads((reports / batch / f"{ids[1]}.json").read_text())["failure"]
     assert failure["stage"] == "annotate"
     events.clear()
