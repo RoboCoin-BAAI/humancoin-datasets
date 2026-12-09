@@ -259,12 +259,13 @@ def prepare_rectified_openvins_calibration(
     manifest_path: str | Path,
     camera_imu_path: str | Path,
     imu_path: str | Path,
-    rectify_params_path: str | Path,
+    rectify_params_path: str | Path | None,
     output_dir: str | Path,
     *,
     stereo_camera_path: str | Path | None = None,
     camera_ids: tuple[int, ...] = (0, 1),
     downsample_cameras: bool = True,
+    rectified_extrinsics: bool = False,
 ) -> OpenVinsCalibration:
     """Write OpenVINS configs for rectified left mono or stereo cameras."""
     if camera_ids not in ((0,), (0, 1)):
@@ -272,17 +273,18 @@ def prepare_rectified_openvins_calibration(
     manifest = _load_json(Path(manifest_path).expanduser().resolve())
     camera_source = _load_yaml(Path(camera_imu_path).expanduser().resolve())
     imu_source = _load_yaml(Path(imu_path).expanduser().resolve())
-    rectify_source_path = Path(rectify_params_path).expanduser().resolve()
-    rectify = _load_yaml(rectify_source_path)
+    rectify = {}
     stereo_source = None
-    if len(camera_ids) == 1:
-        pass  # Left mono does not require or consume stereo geometry.
-    elif stereo_camera_path is None:
-        inferred_stereo_path = rectify_source_path.parent / "camera-camchain.yaml"
-        if inferred_stereo_path.exists():
-            stereo_source = _load_yaml(inferred_stereo_path)
-    else:
-        stereo_source = _load_yaml(Path(stereo_camera_path).expanduser().resolve())
+    if not rectified_extrinsics:
+        if rectify_params_path is None:
+            raise ValueError("Raw camera extrinsics require rectification parameters")
+        rectify_source_path = Path(rectify_params_path).expanduser().resolve()
+        rectify = _load_yaml(rectify_source_path)
+        if len(camera_ids) == 2:
+            stereo_path = (Path(stereo_camera_path).expanduser().resolve() if stereo_camera_path
+                           else rectify_source_path.parent / "camera-camchain.yaml")
+            if stereo_camera_path or stereo_path.exists():
+                stereo_source = _load_yaml(stereo_path)
     output = Path(output_dir).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
 
@@ -296,14 +298,14 @@ def prepare_rectified_openvins_calibration(
         rotation_key = f"R{output_id + 1}"
         if source_key not in camera_source:
             raise KeyError(f"Camera calibration does not contain {source_key}")
-        if rotation_key not in rectified:
+        if not rectified_extrinsics and rotation_key not in rectified:
             raise KeyError(f"Rectification parameters do not contain {rotation_key}")
         raw_intrinsics = manifest["intrinsics"][rect_key]
         transform_cam_imu = _validate_transform(
             camera_source[source_key]["T_cam_imu"],
             name=f"{source_key}.T_cam_imu",
         )
-        if output_id == 1 and stereo_source is not None:
+        if output_id == 1 and stereo_source is not None and not rectified_extrinsics:
             stereo_camera_key = f"cam{source_id}"
             if stereo_camera_key not in stereo_source:
                 raise KeyError(
@@ -315,7 +317,8 @@ def prepare_rectified_openvins_calibration(
             )
             transform_cam_imu = transform_cam_prev @ raw_transforms_cam_imu[0]
         raw_transforms_cam_imu.append(transform_cam_imu)
-        rect_rotation = np.asarray(rectified[rotation_key], dtype=np.float64)
+        rect_rotation = (np.eye(3) if rectified_extrinsics
+                         else np.asarray(rectified[rotation_key], dtype=np.float64))
         if rect_rotation.shape != (3, 3):
             raise ValueError(f"{rotation_key} must be 3x3, got {rect_rotation.shape}")
         transform_rect_cam_imu = np.eye(4)

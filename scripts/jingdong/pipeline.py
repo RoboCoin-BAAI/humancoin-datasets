@@ -68,8 +68,10 @@ def process_instance(uri, args, client, report):
 
     name = uri.rstrip("/").rsplit("/", 1)[-1]
     import re
-    if not re.fullmatch(r"instance-[A-Za-z0-9]+", name):
-        raise ValueError(f"Expected a Jingdong instance directory: {uri}")
+    if not re.fullmatch(args.episode_pattern, name):
+        raise ValueError(f"Unexpected {args.dataset} episode directory: {uri}")
+    if args.dataset == "zhangyudongli" and uri != args.source + "episodes/" + name + "/":
+        raise ValueError(f"Unexpected Zhangyudongli source prefix: {uri}")
     raw = args.raw_root / args.batch_id / name
     converted = args.output_root / args.batch_id / name
     annotation = converted / "annotation/episode_000000_structured.json"
@@ -79,7 +81,7 @@ def process_instance(uri, args, client, report):
     identity_hash = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     record = json.loads(record_path.read_text()) if record_path.exists() else dict(
         instance=name, identity=identity, identity_hash=identity_hash,
-        stages={stage: {"status": "pending"} for stage in STAGES})
+        stages={stage: {"status": "pending"} for stage in args.stages})
     if record.get("identity_hash") != identity_hash:
         previous_identity = dict(record.get("identity", {}))
         previous_identity["destination"] = identity["destination"]
@@ -102,8 +104,9 @@ def process_instance(uri, args, client, report):
             converted, "HumanCOIN/" + name,
             json.loads((converted / "meta/info.json").read_text())),
         "upload": lambda: client.upload_directory(
-            converted, upload_plan(converted, args.destination)[0]["destination"],
-            recursive_copy=True, exclude=("annotation/argus",)),
+            converted, upload_plan(converted, args.destination,
+                                   episode_pattern=args.episode_pattern)[0]["destination"],
+            recursive_copy=True, exclude=args.upload_exclude),
     }
     artifacts = {
         "download": raw / ".ks3_download.json",
@@ -111,7 +114,10 @@ def process_instance(uri, args, client, report):
         "annotate": annotation,
     }
     record["status"] = "running"
-    for stage in STAGES:
+    if args.dataset == "zhangyudongli":
+        # Let the downloader verify the receipt belongs to this delivery.
+        artifacts.pop("download")
+    for stage in args.stages:
         previous = record["stages"][stage]
         if stage == "quality":
             record["stages"][stage] = dict(status="not_configured")
@@ -124,6 +130,11 @@ def process_instance(uri, args, client, report):
             atomic_json(record_path, record)
             print(f"REUSE {name}: {stage}", flush=True)
             continue
+        if stage == "vio" and previous.get("status") == "done" and all(
+                (converted / "data/chunk-000/episode_000000" / f"{key}.parquet").is_file()
+                for key in ("observation.relative_head_pose", "observation.relative_head_pose_status")):
+            print(f"REUSE {name}: vio", flush=True)
+            continue
         record["stages"][stage] = dict(status="running", started_at=now(),
                                       attempts=previous.get("attempts", 0) + 1)
         atomic_json(record_path, record)
@@ -133,7 +144,7 @@ def process_instance(uri, args, client, report):
             if stage == "upload":
                 sync_task(converted)
             # Keep subprocess diagnostics per instance, including errors before model dispatch.
-            if stage in ("convert", "annotate"):
+            if stage in ("convert", "annotate", "vio"):
                 with log.open("a", encoding="utf-8") as stream:
                     run_logged_stage(stage, args, raw, converted, annotation, stream)
             else:
@@ -158,25 +169,37 @@ def process_instance(uri, args, client, report):
 
 def run_logged_stage(stage, args, raw, converted, annotation, stream):
     if stage == "convert":
-        values = [args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/jingdong/convert_jingdong.py",
+        converter = REPO / "third_party/Multi-Frequency-LeRobot/format_convert" / args.dataset / f"convert_{args.dataset}.py"
+        values = [args.python, converter,
                   "--source", raw, "--output-dir", converted, "--ffmpeg", args.ffmpeg]
+    elif stage == "vio":
+        values = [args.python, "-m", "humancoin_datasets.lerobot_vio.zhangyudongli.run",
+                  "--source", converted, "--openvins-root", args.openvins_root,
+                  "--stereo-tolerance-s", "0.001", "--time-offset-mode", "estimate",
+                  "--timing-bootstrap", "auto", "--init-mode", "dynamic"]
     else:
         values = [args.python, REPO / "third_party/argus/review/base/run.py",
                   "--data", converted / "videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4",
                   "--output", annotation, "--model", args.model,
                   "--sample-fps", args.sample_fps, "--cap", "0"]
+        if args.dataset == "zhangyudongli":
+            values.append("--retry-once")
     subprocess.run([str(value) for value in values], cwd=REPO, check=True,
                    stdout=stream, stderr=subprocess.STDOUT)
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, dataset="jingdong"):
+    parser = argparse.ArgumentParser(description=f"Process one {dataset} batch with per-episode stage records.")
+    zhangyudongli = dataset == "zhangyudongli"
+    root = f"ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/{dataset}/"
     parser.add_argument("--batch-id", required=True, type=batch_name)
-    parser.add_argument("--source", default="ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/jingdong/")
-    parser.add_argument("--destination", default="ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/jingdong/jingdong_humancoin/")
-    parser.add_argument("--raw-root", type=Path, default=Path.home() / "data/jingdong")
-    parser.add_argument("--output-root", type=Path, default=Path.home() / "data/jingdong_humancoin")
-    parser.add_argument("--report-root", type=Path, default=Path.home() / "data/jingdong_pipeline")
+    parser.add_argument("--source", default=root + ("synapx_dataset_v1/" if zhangyudongli else ""))
+    parser.add_argument("--destination", default=root + f"{dataset}_humancoin/")
+    parser.add_argument("--raw-root", type=Path, default=Path.home() / "data" / dataset)
+    parser.add_argument("--output-root", type=Path, default=Path.home() / "data" / f"{dataset}_humancoin")
+    parser.add_argument("--report-root", type=Path, default=Path.home() / "data" / f"{dataset}_pipeline")
+    if zhangyudongli:
+        parser.add_argument("--openvins-root", type=Path, default=REPO / "third_party/open_vins")
     parser.add_argument("--ks3-tool", type=Path, default=Path("/opt/ks3/ks3util-2.18"))
     parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
     parser.add_argument("--python", default=sys.executable)
@@ -188,13 +211,17 @@ def main(argv=None):
                         help="Concurrent instances; stages within each instance remain sequential")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--delete-local", dest="delete_local", action="store_true",
-                         help="Delete local instance data after verified upload (default)")
+                         help="Delete local instance data after verified upload")
     cleanup.add_argument("--keep-local", dest="delete_local", action="store_false",
                          help="Keep local instance data after upload")
-    parser.set_defaults(delete_local=True)
+    parser.set_defaults(delete_local=not zhangyudongli)
     parser.add_argument("--prepare-batches", action="store_true",
                         help="Generate and upload missing batch inventories before processing")
     args = parser.parse_args(argv)
+    args.dataset = dataset
+    args.episode_pattern = r"[0-9]+" if zhangyudongli else r"instance-[A-Za-z0-9]+"
+    args.stages = ("download", "convert", "load", "annotate", "vio", "upload") if zhangyudongli else STAGES
+    args.upload_exclude = ("annotation/argus", "vio", "vio_zupt", "vio_raw", "vio_raw_zupt") if zhangyudongli else ("annotation/argus",)
     if args.jobs < 1 or args.workers < 1 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
         parser.error("jobs, workers and sample-fps must be positive")
     for name in ("raw_root", "output_root", "report_root"):
@@ -206,7 +233,7 @@ def main(argv=None):
         if args.prepare_batches:
             batches = args.raw_root / "batches"
             if not (batches / "inventory.json").exists():
-                command([args.python, "-m", "humancoin_datasets.download_data.jingdong.inventory",
+                command([args.python, "-m", f"humancoin_datasets.download_data.{dataset}.inventory",
                          "--ks3-tool", args.ks3_tool, "--ks3-config", args.ks3_config,
                          "--output-dir", batches])
             command([args.python, "-m", "humancoin_datasets.upload_data.base.upload_batches",
@@ -237,7 +264,7 @@ def main(argv=None):
                 atomic_json(report / "summary.json", dict(
                     batch=args.batch_id, total=len(paths), processed=len(results),
                     done=sum(r["status"] == "done" for r in results), results=results))
-        rows = from_records(report)
+        rows = from_records(report, "[0-9]*.json" if zhangyudongli else "instance-*.json")
         if rows:
             publish(rows, args.batch_id, args.destination,
                     args.report_root / "final_batch_csv", client)
