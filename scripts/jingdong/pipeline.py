@@ -7,10 +7,12 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import shutil
 import sys
+from threading import Lock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
@@ -118,7 +120,7 @@ def process_instance(uri, args, client, report):
         # Let the downloader verify the receipt belongs to this delivery.
         artifacts.pop("download")
     for stage in args.stages:
-        previous = record["stages"][stage]
+        previous = record["stages"].get(stage, {})
         if stage == "quality":
             record["stages"][stage] = dict(status="not_configured")
             atomic_json(record_path, record)
@@ -144,7 +146,7 @@ def process_instance(uri, args, client, report):
             if stage == "upload":
                 sync_task(converted)
             # Keep subprocess diagnostics per instance, including errors before model dispatch.
-            if stage in ("convert", "annotate", "vio"):
+            if stage in ("convert", "annotate", "vio", "blur"):
                 with log.open("a", encoding="utf-8") as stream:
                     run_logged_stage(stage, args, raw, converted, annotation, stream)
             else:
@@ -177,6 +179,20 @@ def run_logged_stage(stage, args, raw, converted, annotation, stream):
                   "--source", converted, "--openvins-root", args.openvins_root,
                   "--stereo-tolerance-s", "0.001", "--time-offset-mode", "estimate",
                   "--timing-bootstrap", "auto", "--init-mode", "dynamic"]
+    elif stage == "blur":
+        values = [args.python, "-m", "humancoin_datasets.video_privacy_blur.base",
+                  "--root", converted, "--device", "cpu", "--weights", args.blur_weights,
+                  "--state-dir", args.report_root / args.batch_id / "privacy_blur" / converted.name,
+                  "--threads", args.blur_threads, "--conf", args.blur_conf]
+        # Let other instances convert while limiting face blur to one CPU job.
+        env = os.environ.copy()
+        ffmpeg = shutil.which(args.ffmpeg)
+        if ffmpeg:
+            env["PATH"] = str(Path(ffmpeg).absolute().parent) + os.pathsep + env.get("PATH", "")
+        with args.blur_lock:
+            subprocess.run([str(value) for value in values], cwd=REPO, check=True,
+                           stdout=stream, stderr=subprocess.STDOUT, env=env)
+        return
     else:
         values = [args.python, REPO / "third_party/argus/review/base/run.py",
                   "--data", converted / "videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4",
@@ -200,6 +216,10 @@ def main(argv=None, *, dataset="jingdong"):
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data" / f"{dataset}_pipeline")
     if zhangyudongli:
         parser.add_argument("--openvins-root", type=Path, default=REPO / "third_party/open_vins")
+        parser.add_argument("--blur-weights", type=Path, default=REPO / "conf/models/yolov8n-face.pt")
+        parser.add_argument("--blur-threads", type=int, default=8)
+        parser.add_argument("--blur-conf", type=float, default=.75,
+                            help="Minimum face detection confidence (default: 0.75)")
     parser.add_argument("--ks3-tool", type=Path, default=Path("/opt/ks3/ks3util-2.18"))
     parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
     parser.add_argument("--python", default=sys.executable)
@@ -220,7 +240,14 @@ def main(argv=None, *, dataset="jingdong"):
     args = parser.parse_args(argv)
     args.dataset = dataset
     args.episode_pattern = r"[0-9]+" if zhangyudongli else r"instance-[A-Za-z0-9]+"
-    args.stages = ("download", "convert", "load", "annotate", "vio", "upload") if zhangyudongli else STAGES
+    args.stages = ("download", "convert", "load", "annotate", "vio", "blur", "upload") if zhangyudongli else STAGES
+    if zhangyudongli:
+        args.blur_weights = args.blur_weights.expanduser().resolve()
+        if not .25 <= args.blur_conf <= 1:
+            parser.error("--blur-conf must be between 0.25 and 1")
+        if args.blur_threads < 1 or not args.blur_weights.is_file():
+            parser.error("Face blur requires positive --blur-threads and an existing --blur-weights file")
+        args.blur_lock = Lock()
     args.upload_exclude = ("annotation/argus", "vio", "vio_zupt", "vio_raw", "vio_raw_zupt") if zhangyudongli else ("annotation/argus",)
     if args.jobs < 1 or args.workers < 1 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
         parser.error("jobs, workers and sample-fps must be positive")
