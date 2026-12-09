@@ -183,7 +183,7 @@ def run_logged_stage(stage, args, raw, converted, annotation, stream):
         values = [args.python, "-m", "humancoin_datasets.video_privacy_blur.base",
                   "--root", converted, "--device", "cpu", "--weights", args.blur_weights,
                   "--state-dir", args.report_root / args.batch_id / "privacy_blur" / converted.name,
-                  "--threads", args.blur_threads]
+                  "--threads", args.blur_threads, "--conf", args.blur_conf]
         # Let other instances convert while limiting face blur to one CPU job.
         env = os.environ.copy()
         ffmpeg = shutil.which(args.ffmpeg)
@@ -218,6 +218,8 @@ def main(argv=None, *, dataset="jingdong"):
         parser.add_argument("--openvins-root", type=Path, default=REPO / "third_party/open_vins")
         parser.add_argument("--blur-weights", type=Path, default=REPO / "conf/models/yolov8n-face.pt")
         parser.add_argument("--blur-threads", type=int, default=8)
+        parser.add_argument("--blur-conf", type=float, default=.55,
+                            help="Minimum face detection confidence (default: 0.55)")
     parser.add_argument("--ks3-tool", type=Path, default=Path("/opt/ks3/ks3util-2.18"))
     parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
     parser.add_argument("--python", default=sys.executable)
@@ -241,6 +243,8 @@ def main(argv=None, *, dataset="jingdong"):
     args.stages = ("download", "convert", "load", "annotate", "vio", "blur", "upload") if zhangyudongli else STAGES
     if zhangyudongli:
         args.blur_weights = args.blur_weights.expanduser().resolve()
+        if not .25 <= args.blur_conf <= 1:
+            parser.error("--blur-conf must be between 0.25 and 1")
         if args.blur_threads < 1 or not args.blur_weights.is_file():
             parser.error("Face blur requires positive --blur-threads and an existing --blur-weights file")
         args.blur_lock = Lock()
