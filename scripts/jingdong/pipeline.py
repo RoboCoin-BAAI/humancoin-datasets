@@ -218,8 +218,8 @@ def main(argv=None, *, dataset="jingdong"):
         parser.add_argument("--openvins-root", type=Path, default=REPO / "third_party/open_vins")
         parser.add_argument("--blur-weights", type=Path, default=REPO / "conf/models/yolov8n-face.pt")
         parser.add_argument("--blur-threads", type=int, default=8)
-        parser.add_argument("--blur-conf", type=float, default=.55,
-                            help="Minimum face detection confidence (default: 0.55)")
+        parser.add_argument("--blur-conf", type=float, default=.75,
+                            help="Minimum face detection confidence (default: 0.75)")
     parser.add_argument("--ks3-tool", type=Path, default=Path("/opt/ks3/ks3util-2.18"))
     parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
     parser.add_argument("--python", default=sys.executable)
