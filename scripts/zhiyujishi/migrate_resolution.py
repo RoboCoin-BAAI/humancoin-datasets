@@ -14,7 +14,7 @@ from humancoin_datasets.upload_data.zhiyujishi.run import (
     DESTINATION, FINAL_ANNOTATION, OLD_GROUP, RAW_ANNOTATION, publication_parts, read_metadata,
     resized_group, resolution_receipt_uri, source_recording_id,
 )
-from scripts.zhiyujishi.crop_existing import crop_dataset, validate
+from scripts.zhiyujishi.crop_existing import check_ffmpeg, crop_dataset, validate
 from scripts.zhiyujishi.migrate_upload_names import data_files, download_metadata, index
 
 
@@ -110,6 +110,8 @@ def migrate(client, root, workers, ffmpeg, recording_id, apply, cutover):
         for old, (new, _) in replacements.items():
             print(f"{old} -> {new}")
         return
+    if replacements:
+        check_ffmpeg(ffmpeg)
     verified = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
         jobs = {pool.submit(stage_recording, client, root, old, new, snapshot[old], name, ffmpeg): (old, new)

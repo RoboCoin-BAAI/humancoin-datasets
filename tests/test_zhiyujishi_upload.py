@@ -140,6 +140,7 @@ def test_resolution_cutover_and_receipt_reuse(monkeypatch):
         return target_objects
 
     monkeypatch.setattr(migrate_resolution, "stage_recording", stage)
+    monkeypatch.setattr(migrate_resolution, "check_ffmpeg", lambda ffmpeg: None)
     migrate_resolution.migrate(client, root, 1, "ffmpeg", None, True, True)
     assert not client.objects(old)
     previous = dict(destination_uri=old, file_sizes={path: len(body) for path, body in files.items()})

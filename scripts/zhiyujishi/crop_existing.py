@@ -27,9 +27,31 @@ def video_properties(path):
             raise ValueError(f"Expected a single H.264 YUV420 stream: {path}")
         timeline = [(packet.pts * stream.time_base, packet.duration * stream.time_base)
                     for packet in container.demux(stream) if packet.pts is not None]
-        if not timeline or stream.frames != len(timeline) or stream.time_base.numerator != 1:
+        if not timeline or stream.frames != len(timeline):
             raise ValueError(f"Invalid frame timeline: {path}")
-        return (stream.width, stream.height), stream.time_base, timeline
+        return (stream.width, stream.height), timeline
+
+
+def crop_command(ffmpeg, input_args, output, x, y):
+    width, height = RESOLUTION
+    return [ffmpeg, "-nostdin", "-v", "error", *input_args, "-map", "0:v:0",
+            "-vf", f"crop={width}:{height}:{x}:{y},setsar=1", "-vsync", "0",
+            "-an", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast",
+            "-crf", "18", "-bf", "0", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(output)]
+
+
+def check_ffmpeg(ffmpeg):
+    width, height = RESOLUTION
+    with TemporaryDirectory() as work:
+        output = Path(work) / "probe.mp4"
+        command = crop_command(ffmpeg, ["-f", "rawvideo", "-pix_fmt", "yuv420p",
+                                        "-s", f"{width}x{height}", "-r", "30", "-i", "pipe:0"], output, 0, 0)
+        result = subprocess.run(command, input=bytes(width * height * 3 // 2), capture_output=True)
+        if result.returncode:
+            raise RuntimeError(f"FFmpeg crop preflight failed for {ffmpeg}: {result.stderr.decode(errors='replace').strip()}")
+        size, timeline = video_properties(output)
+        if size != RESOLUTION or len(timeline) != 1:
+            raise RuntimeError(f"FFmpeg crop preflight generated an unexpected video: {ffmpeg}")
 
 
 def crop_dataset(dataset, ffmpeg):
@@ -54,7 +76,7 @@ def crop_dataset(dataset, ffmpeg):
         video = dataset / relative
         if not video.resolve().is_relative_to(dataset.resolve()):
             raise ValueError(f"Video path escapes the dataset: {relative}")
-        size, time_base, timeline = video_properties(video)
+        size, timeline = video_properties(video)
         spec = info["features"][key]
         manifest_video = manifest["videos"][side]
         if (size != old_size or spec["shape"] != [size[1], size[0], 3]
@@ -65,14 +87,8 @@ def crop_dataset(dataset, ffmpeg):
         stereo_timeline = timeline
         with TemporaryDirectory(dir=video.parent) as temp:
             cropped = Path(temp) / video.name
-            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-filter_threads", "1",
-                            "-threads", "2", "-i", str(video), "-map", "0:v:0",
-                            "-vf", f"crop={width}:{height}:{x}:{y}:exact=1,setsar=1",
-                            "-vsync", "0", "-video_track_timescale", str(time_base.denominator),
-                            "-an", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast",
-                            "-crf", "18", "-bf", "0", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-                            str(cropped)], check=True)
-            new_size, _, new_timeline = video_properties(cropped)
+            subprocess.run(crop_command(ffmpeg, ["-threads", "2", "-i", str(video)], cropped, x, y), check=True)
+            new_size, new_timeline = video_properties(cropped)
             if new_size != RESOLUTION or new_timeline != timeline:
                 raise ValueError(f"Crop changed the frame timeline or produced the wrong size: {video}")
             cropped.replace(video)
