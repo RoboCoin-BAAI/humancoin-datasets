@@ -36,11 +36,11 @@ def remux(samples, path, fps, ffmpeg):
     )
 
 
-SIDES = ("left", "right", "left_outer0", "right_outer0")
+SIDES = ("left", "right")
 TOPICS = [f"/octosense/ego/{stream}/image_compressed"
-          for stream in ("stereo/left", "stereo/right", "left_camera", "right_camera")]
+          for stream in ("stereo/left", "stereo/right")]
 FEATURES = [f"observation.images.head_{name}"
-            for name in ("left_rectified", "right_rectified", "left_outer0", "right_outer0")]
+            for name in ("left_rectified", "right_rectified")]
 
 
 def read_stereo(path):
@@ -60,7 +60,7 @@ def read_stereo(path):
 
 def rectify_calibration(raw):
     cameras = [next(camera for camera in raw.values() if camera["rostopic"] == topic)
-               for topic in TOPICS[:2]]
+               for topic in TOPICS]
     size = tuple(cameras[0]["resolution"])
     matrices, distortions = [], []
     for camera in cameras:
@@ -83,9 +83,9 @@ def rectify_calibration(raw):
         raise ValueError("Expected horizontal left-reference stereo")
     # Keep the stereo axes and baseline while limiting peripheral perspective stretch.
     focal = float(np.mean([k[i, i] for k in matrices for i in (0, 1)]))
-    output_size = (1000, 800)
+    output_size = (1200, 900)
     cx = (output_size[0] - 1) / 2
-    cy = (562 - 1) / 2 + 40  # Extend the 640-pixel viewport by 40 above and 120 below.
+    cy = (562 - 1) / 2 + 90  # Preserve the previous vertical offset from the viewport center.
     tx = p2[0, 3] / p1[0, 0]
     p1 = np.array([[focal, 0, cx, 0], [0, focal, cy, 0], [0, 0, 1, 0]])
     p2 = p1.copy()
@@ -102,9 +102,6 @@ def write_rectified_camchains(directory, raw, stereo, size):
     chains = {}
     for i, (topic, feature) in enumerate(zip(TOPICS, FEATURES)):
         camera = next(item for item in raw.values() if item["rostopic"] == topic)
-        if i >= 2:
-            chains[f"cam{i}"] = dict(camera, video_feature=feature)
-            continue
         rect = np.eye(4)
         rect[:3, :3] = stereo[f"R{i + 1}"]
         projection = stereo[f"P{i + 1}"]
@@ -182,7 +179,7 @@ def convert(source, output, ffmpeg):
     streams = read_stereo(recording)
     timestamps = sorted(set.intersection(*({stamp for stamp, _ in stream} for stream in streams)))
     if not timestamps:
-        raise ValueError("No frames share a capture timestamp across all four cameras")
+        raise ValueError("No frames share a capture timestamp across the stereo pair")
     if len(timestamps) > 1 and np.max(np.diff(timestamps)) > 1.5e9 / fps:
         raise ValueError("Matched stereo frames have gaps incompatible with nominal FPS")
     paired = set(timestamps)
@@ -198,28 +195,20 @@ def convert(source, output, ffmpeg):
         features = {}
         manifest = dict(dataset_name=source.name, sequence_name="episode_000000",
                         reference_camera="left", videos={}, intrinsics={}, camera_features={},
-                        stereo_pair=[key.rsplit(".", 1)[-1] for key in FEATURES[:2]],
+                        stereo_pair=[key.rsplit(".", 1)[-1] for key in FEATURES],
                         frame_policy="exact ROS header timestamp match", synchronization_checked=True,
                         extrinsics={"baseline_m": float(-stereo["P2"][0, 3] / stereo["P2"][0, 0])},
                         source_episode=str(output / data.relative_to(stage)))
-        cameras = {camera["rostopic"]: camera for camera in raw_calibration.values()}
         for i, (side, key, samples) in enumerate(zip(SIDES, FEATURES, streams)):
-            if i < 2:
-                source_size, output_size, camera_maps = input_size, size, maps[i]
-                p = stereo[f"P{i + 1}"]
-                intrinsics = [float(p[0, 0]), float(p[1, 1]), float(p[0, 2]), float(p[1, 2])]
-            else:
-                camera = cameras[TOPICS[i]]
-                source_size = output_size = tuple(camera["resolution"])
-                camera_maps = None
-                intrinsics = camera["intrinsics"]
-            width, height = output_size
+            p = stereo[f"P{i + 1}"]
+            intrinsics = [float(p[0, 0]), float(p[1, 1]), float(p[0, 2]), float(p[1, 2])]
+            width, height = size
             raw_video = work / f"{side}.mp4"
             relative = layout.DEFAULT_VIDEO_PATH.format(episode_chunk=0, episode_index=0, video_key=key)
             remux(samples, raw_video, fps, ffmpeg)
             selected = {i for i, (stamp, _) in enumerate(samples) if stamp in paired}
-            encode_rectified(raw_video, stage / relative, selected, camera_maps, source_size,
-                             output_size, fps, ffmpeg, len(samples))
+            encode_rectified(raw_video, stage / relative, selected, maps[i], input_size,
+                             size, fps, ffmpeg, len(samples))
             pq.write_table(pa.table(common), data / f"{key}.parquet")
             features[key] = dict(dtype="video", shape=[height, width, 3], names=["h", "w", "c"],
                                  fps=fps, tolerance_s=0.02, info={
@@ -250,7 +239,7 @@ def convert(source, output, ffmpeg):
         write_json(stage / "calibrations/source_geometry.json", raw_calibration)
         write_rectified_camchains(stage / "calibrations", raw_calibration, stereo, size)
         stage.rename(output)
-    print(f"Converted {count} synchronized four-camera frames -> {output}")
+    print(f"Converted {count} synchronized stereo frames -> {output}")
 
 
 if __name__ == "__main__":
