@@ -3,3 +3,8 @@ __pycache__/
 
 # ks3util resume state; local download progress only
 .ks3util_checkpoint/
+
+# Local runtime logs and downloaded model weights
+logs/
+weights/
+/yolov8s-worldv2.pt
