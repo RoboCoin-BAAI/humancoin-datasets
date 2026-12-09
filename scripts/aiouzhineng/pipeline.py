@@ -496,8 +496,10 @@ def run_vio_method(method, args, source, log, segment):
     with log.open("a", encoding="utf-8") as stream:
         stream.write(f"\n===== {segment.name} method={method} =====\n")
         stream.flush()
-        completed = subprocess.run([str(value) for value in values], cwd=REPO,
-                                   stdout=stream, stderr=subprocess.STDOUT)
+        completed = subprocess.run(
+            [str(value) for value in values], cwd=REPO,
+            env=cpu_limit_env(getattr(args, "cpu_threads", 2)),
+            stdout=stream, stderr=subprocess.STDOUT)
     if method == "openvins":
         result = openvins_attempt_result(segment, completed.returncode)
     else:
@@ -596,11 +598,23 @@ def annotation_credentials():
     return values
 
 
+def cpu_limit_env(threads):
+    """Leave headroom for the desktop: cap BLAS/OpenMP/OpenCV-style pools."""
+    environment = os.environ.copy()
+    value = str(max(1, int(threads)))
+    environment["AIOU_CPU_THREADS"] = value
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                 "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        environment[name] = value
+    return environment
+
+
 def run_logged_stage(stage, args, source, log, segment=None):
     log.parent.mkdir(parents=True, exist_ok=True)
     if stage == "convert":
         values = [args.python, REPO / "third_party/Multi-Frequency-LeRobot/format_convert/aiou/convert_aiou.py",
-                  "--source", source, "--output-dir", args.output_root / args.batch_id, "--ffmpeg", args.ffmpeg]
+                  "--source", source, "--output-dir", args.output_root / args.batch_id, "--ffmpeg", args.ffmpeg,
+                  "--cpu-threads", args.cpu_threads]
     elif stage == "vio":
         return run_segment_vio_cascade(args, source, log, segment)
     elif stage == "annotate":
@@ -610,9 +624,8 @@ def run_logged_stage(stage, args, source, log, segment=None):
                   "--retry-once"]
     else:
         raise ValueError(f"Unsupported logged stage: {stage}")
-    environment = None
+    environment = cpu_limit_env(args.cpu_threads)
     if stage == "annotate":
-        environment = os.environ.copy()
         environment.pop("XMSXB_API_KEY", None)
         environment.update(args.annotation_env)
     with log.open("a", encoding="utf-8") as stream:
@@ -636,7 +649,10 @@ def main(argv=None):
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
     parser.add_argument("--openvins-root", type=Path, default=REPO / "third_party/open_vins")
-    parser.add_argument("--basalt-threads", type=int, default=8)
+    parser.add_argument("--basalt-threads", type=int, default=2,
+                        help="Basalt worker threads (keep low so the desktop stays usable)")
+    parser.add_argument("--cpu-threads", type=int, default=2,
+                        help="Cap convert OpenCV/OpenMP/ffmpeg threads per process")
     parser.add_argument("--vio-max-frames", type=int, default=0,
                         help="Optional smoke-test cap for Basalt/OpenVINS (0 = full segment)")
     parser.add_argument("--model", default="qwen3.7-plus")
@@ -652,10 +668,10 @@ def main(argv=None):
                          help="Keep local episode data after upload")
     parser.set_defaults(delete_local=True)
     args = parser.parse_args(argv)
-    if (args.jobs < 1 or args.workers < 1 or args.basalt_threads < 1
+    if (args.jobs < 1 or args.workers < 1 or args.basalt_threads < 1 or args.cpu_threads < 1
             or args.vio_max_frames < 0 or (args.limit is not None and args.limit < 1)
             or not math.isfinite(args.sample_fps) or args.sample_fps <= 0):
-        parser.error("jobs, workers, limit, vio-max-frames and sample-fps must be positive")
+        parser.error("jobs, workers, basalt-threads, cpu-threads, limit, vio-max-frames and sample-fps must be positive")
     args.openvins_root = args.openvins_root.expanduser()
     for name in ("raw_root", "output_root", "report_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())

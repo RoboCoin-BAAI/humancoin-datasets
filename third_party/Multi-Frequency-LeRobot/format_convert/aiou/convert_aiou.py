@@ -160,12 +160,35 @@ def _write_source_video(bag, sensor_id, target, ffmpeg, fps, width, height):
     return clocks
 
 
+def _cpu_threads():
+    """Keep convert/ffmpeg from saturating the whole machine."""
+    raw = os.environ.get("AIOU_CPU_THREADS", "2").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 2
+    return max(1, value)
+
+
+def _limit_native_threads(threads):
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                 "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        os.environ[name] = str(threads)
+    try:
+        import cv2
+        cv2.setNumThreads(threads)
+    except Exception:
+        pass
+
+
 def _encoder(target, width, height, fps, ffmpeg, log):
     target.parent.mkdir(parents=True, exist_ok=True)
+    threads = _cpu_threads()
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}",
                "-r", str(fps), "-i", "pipe:0", "-an", "-c:v", "libx264",
-               "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+               "-preset", "fast", "-threads", str(threads), "-x264-params", f"threads={threads}",
+               "-crf", "18", "-pix_fmt", "yuv420p",
                "-movflags", "+faststart", str(target)]
     return subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log.open("wb"))
 
@@ -704,7 +727,14 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     sibling = Path(sys.executable).resolve().parent / "ffmpeg"
     parser.add_argument("--ffmpeg", default=str(sibling) if sibling.is_file() and os.access(sibling, os.X_OK) else "ffmpeg")
+    parser.add_argument("--cpu-threads", type=int, default=None,
+                        help="Cap OpenCV/OpenMP/ffmpeg threads (default AIOU_CPU_THREADS or 2)")
     args = parser.parse_args()
+    threads = args.cpu_threads if args.cpu_threads is not None else _cpu_threads()
+    if threads < 1:
+        parser.error("--cpu-threads must be positive")
+    os.environ["AIOU_CPU_THREADS"] = str(threads)
+    _limit_native_threads(threads)
     found = episodes(args.source)
     if not found:
         parser.error("No episode directories with dataset.mcap found")
