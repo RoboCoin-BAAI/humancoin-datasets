@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -184,9 +185,13 @@ def run_logged_stage(stage, args, raw, converted, annotation, stream):
                   "--state-dir", args.report_root / args.batch_id / "privacy_blur" / converted.name,
                   "--threads", args.blur_threads]
         # Let other instances convert while limiting face blur to one CPU job.
+        env = os.environ.copy()
+        ffmpeg = shutil.which(args.ffmpeg)
+        if ffmpeg:
+            env["PATH"] = str(Path(ffmpeg).absolute().parent) + os.pathsep + env.get("PATH", "")
         with args.blur_lock:
             subprocess.run([str(value) for value in values], cwd=REPO, check=True,
-                           stdout=stream, stderr=subprocess.STDOUT)
+                           stdout=stream, stderr=subprocess.STDOUT, env=env)
         return
     else:
         values = [args.python, REPO / "third_party/argus/review/base/run.py",
