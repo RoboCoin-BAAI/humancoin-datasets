@@ -572,7 +572,7 @@ def _write_segment(source, annotation, stage, final, index, total,
     write_json(stage / "calibrations/source_geometry.json", dict(
         source_video="equidistant head stereo extracted from mcap, then undistorted, rectified, and split",
         distortion_model="equidistant",
-        rectification="L1 EquidistantCameraModel.stereo_rectify, balance 0, valid-region crop",
+        rectification="L1 EquidistantCameraModel.stereo_rectify, balance 0, full-frame (no valid-region crop)",
         segment_s=SEGMENT_S, tail_s=TAIL_S,
         segment_index=index, segment_count=total,
         source_time_start_s=float(timestamps[0]), source_time_end_s=float(timestamps[-1]),

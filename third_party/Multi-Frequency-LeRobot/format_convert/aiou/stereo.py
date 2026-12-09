@@ -1,6 +1,7 @@
 """Undistort and stereo-rectify the aiouszhineng head pair.
 
-Uses the same equidistant model and valid-region crop as L1.
+Keeps the raw sensor resolution (no valid-region crop). Remap may leave
+black borders at the edges after fisheye stereo rectification.
 """
 
 import json
@@ -16,7 +17,6 @@ for _parent in Path(__file__).resolve().parents:
 else:
     raise RuntimeError("humancoin_datasets is not above this file")
 
-from humancoin_datasets.lerobot_stereo_rectification.L1.compute import crop_output_maps
 from humancoin_datasets.stereo_rectification.equidistant import EquidistantCameraModel
 
 LEFT_ID = "EgoCentric_Camera_0"
@@ -109,11 +109,13 @@ def calibration(source):
         covered = _map_coverage(pair, size)
         if covered < 0.5:
             raise ValueError(f"Eye {index} remap covers {covered:.1%} of the source frame")
-    maps, params, output_size, output_roi = crop_output_maps(maps, params, size)
+    # Keep the original WxH so published folders match the raw sensor size.
+    width, height = size
+    output_roi = (0, 0, width, height)
     transform = np.eye(4)
     transform[:3, :3] = rotation
     transform[:3, 3] = translation.reshape(3)
-    return dict(params=params, maps=maps, input_size=size, size=output_size,
+    return dict(params=params, maps=maps, input_size=size, size=size,
                 output_roi=output_roi, fps=fps, baseline_m=baseline,
                 left_id=LEFT_ID, right_id=RIGHT_ID, balance=0.0,
                 pinhole_replaced=replaced, left_to_right=transform,
