@@ -47,8 +47,9 @@ def test_stereo_geometry_and_hand_projection():
         rectify_hand([(100, xyz.ravel())], [(100, measured.ravel() + 10)], pixel_spec, left_camera, params)
 
 
-def test_structured_annotation_clips_and_preserves_source_evidence(tmp_path):
-    valid = dict(startTime=100, endTime=3_000_000_100, verbs=["拿起", "放入"], description="把书放入托盘",
+@pytest.mark.parametrize("description", ["把书放入托盘", None])
+def test_structured_annotation_clips_and_preserves_source_evidence(tmp_path, description):
+    valid = dict(startTime=100, endTime=3_000_000_100, verbs=["拿起", "放入"], description=description,
                  objects=["书"], referenceObjects=["托盘"], hand="right")
     invalid = {**valid, "verbs": ["无效"]}
     source = dict(status="completed", annoDetail=dict(timeSegment=dict(segments=[invalid, valid])))
@@ -56,7 +57,9 @@ def test_structured_annotation_clips_and_preserves_source_evidence(tmp_path):
     result = structured_annotation(tmp_path / "annotation.json", tmp_path / "out", raw, source,
                                    1_000_000_100, 2_000_000_100, "整理")
     row, = result["subtask"]
-    assert (row["start_s"], row["end_s"], row["text"], row["arm"]) == (0, 1, valid["description"], "right")
+    assert (row["start_s"], row["end_s"], row["text"], row["arm"], row["object"]) == (
+        0, 1, description or "", "right", "书"
+    )
     assert row["action"] == [] and row["destination"] is None
     assert result["annotation_provenance"]["source_segments"] == [
         dict(index=1, verbs=valid["verbs"], reference_objects=["托盘"])]
@@ -109,6 +112,17 @@ def test_translate_annotation_rejects_untranslated_result(monkeypatch):
     with pytest.raises(ValueError, match="non-English"):
         converter.translate_annotation(annotation, converter.TRANSLATION_MODEL)
     assert annotation["task_description"] == "整理"
+
+
+def test_missing_task_and_subtask_text_stay_empty(monkeypatch):
+    annotation = dict(task_description=None, subtask=[dict(text="", object=None)])
+
+    def unexpected_request(*args, **kwargs):
+        pytest.fail("Task summarization requires at least one action description")
+
+    monkeypatch.setattr(converter, "request_qwen_json", unexpected_request)
+    converter.translate_annotation(annotation, converter.TRANSLATION_MODEL)
+    assert annotation["task_description"] is None
 
 
 @pytest.mark.parametrize("desc", [None, "186460"])

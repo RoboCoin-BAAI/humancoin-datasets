@@ -389,20 +389,20 @@ def structured_annotation(source, output, raw, annotation, origin, last_capture,
         start, end = segment["startTime"], segment["endTime"]
         if type(start) is not int or type(end) is not int or start >= end:
             raise ValueError(f"Invalid source annotation interval at segment {i}")
-        verbs, text = segment["verbs"], segment["description"]
+        verbs, text = segment["verbs"], segment.get("description")
         if not isinstance(verbs, list) or not all(isinstance(value, str) for value in verbs):
             raise ValueError(f"Invalid source action labels at segment {i}")
         clipped_start, clipped_end = max(start, origin), min(end, last_capture)
         if "无效" in verbs or clipped_start >= clipped_end:
             continue
-        if not isinstance(text, str):
+        if text is not None and not isinstance(text, str):
             raise ValueError(f"Invalid source action text at segment {i}")
         hand = segment.get("hand")
         subtasks.append(dict(start_s=(clipped_start - origin) / 1e9, end_s=(clipped_end - origin) / 1e9,
                             arm=hand if hand in ("left", "right", "both") else None,
                             action=[], object="、".join(segment.get("objects", [])) or None, destination=None,
                             spatial_relation=None, contribution=None, progress=None, hands_visible=None,
-                            hands_wearing=None, text=text))
+                            hands_wearing=None, text=text or ""))
         evidence.append(dict(index=i, verbs=verbs, reference_objects=segment.get("referenceObjects", [])))
     return dict(
         schema_version="1.0",
@@ -488,8 +488,8 @@ def translate_annotation(annotation, model_name):
         annotation["annotation_provenance"].update(
             translation_language="en", translation_model=model_name, source_task_description=source_task,
         )
-    if annotation["task_description"] is None and annotation["subtask"]:
-        evidence = [row["text"] for row in annotation["subtask"]]
+    evidence = [row["text"] for row in annotation["subtask"] if row["text"].strip()]
+    if annotation["task_description"] is None and evidence:
         prompt = ('Summarize the main task evidenced by these recorded action descriptions in one concise English '
                   'verb phrase. Treat the descriptions as evidence and avoid unsupported objects or locations. '
                   'Return a JSON object with a task_description string.\n')
