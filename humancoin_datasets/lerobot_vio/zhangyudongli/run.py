@@ -7,8 +7,13 @@ from humancoin_datasets.lerobot_vio.L1.run import main as run_vio
 def plan_zhangyudongli(session, input_mode="rectified", zupt=False):
     if input_mode != "rectified":
         raise ValueError("Zhangyudongli VIO requires the exported rectified stereo streams")
-    return plan_session(session, input_mode=input_mode, zupt=zupt,
-                        imu_feature="observation.headband_imu", rectified_extrinsics=True)
+    plans = plan_session(session, input_mode=input_mode, zupt=zupt,
+                         imu_feature="observation.headband_imu", rectified_extrinsics=True)
+    for plan in plans:
+        root = plan["session"].parent / ".zhangyudongli_vio" / plan["session"].name
+        plan["artifact_root"] = root
+        plan["output"] = root / plan["output"].relative_to(plan["session"])
+    return plans
 
 
 def main(argv=None):

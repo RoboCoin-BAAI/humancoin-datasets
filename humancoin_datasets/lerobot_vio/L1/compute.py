@@ -239,7 +239,8 @@ def run_episode(plan, *, openvins_root, start_s=0., duration_s=None,
     if not prepare_only and (not entry.is_file() or not binary.is_file()):
         raise ValueError(f'Build-release the ROS-free offline target first: {binary}')
     output = plan['output']
-    if not output.resolve().is_relative_to(plan['session']) or output.is_symlink():
+    artifact_root = plan.get('artifact_root', plan['session'])
+    if not output.resolve().is_relative_to(artifact_root) or output.is_symlink():
         raise ValueError('VIO output escapes dataset')
     # A fresh run preserves previous results and avoids mixing old/new artifacts.
     work = output / '.work' / uuid4().hex
@@ -312,8 +313,9 @@ def run_episode(plan, *, openvins_root, start_s=0., duration_s=None,
         metadata.update(published_to_lerobot=True, zupt_enabled=bool(zupt))
         provenance = staging / plan['episode'].relative_to(plan['session']) / (
             'left_camera_pose_provenance.json' if plan.get('publish_left_camera_pose') else 'relative_head_pose_provenance.json')
-        provenance_data = dict(**metadata, report=str((output / 'report.json').relative_to(plan['session'])),
-                               zupt_settings=report['zupt_settings'])
+        provenance_data = dict(**metadata, zupt_settings=report['zupt_settings'])
+        if artifact_root == plan['session']:
+            provenance_data['report'] = str((output / 'report.json').relative_to(plan['session']))
         if plan.get('publish_left_camera_pose'):
             provenance.write_text(json.dumps(provenance_data, indent=2, allow_nan=False), encoding='utf-8')
         else:
@@ -323,9 +325,9 @@ def run_episode(plan, *, openvins_root, start_s=0., duration_s=None,
             key = plan['episode'].relative_to(plan['session']).as_posix()
             feature.setdefault('provenance_by_episode', {})[key] = provenance_data
             info_path.write_text(json.dumps(info, indent=2, allow_nan=False), encoding='utf-8')
-    relative_output = output.relative_to(plan['session'])
-    staged_output = staging / relative_output
-    staged_output.mkdir(parents=True)
+    relative_output = output.relative_to(artifact_root)
+    staged_output = staging / relative_output if artifact_root == plan['session'] else output
+    staged_output.mkdir(parents=True, exist_ok=artifact_root != plan['session'])
     arrays['quality_status'] = np.array(quality['status'])
     np.savez_compressed(staged_output / 'trajectory.npz', **arrays)
     report['lerobot'] = metadata
@@ -364,9 +366,10 @@ def run_initialization_policy(plan, options):
     }[policy]
     attempts = []
     base = 'vio_raw' if plan.get('input_mode') == 'raw' else 'vio'
+    artifact_root = plan.get('artifact_root', plan['session'])
     for mode in modes:
         attempt = dict(plan)
-        attempt['output'] = plan['session'] / (base + ('_zupt' if mode == 'static-zupt' else '')) / plan['episode'].parent.name / plan['episode'].name
+        attempt['output'] = artifact_root / (base + ('_zupt' if mode == 'static-zupt' else '')) / plan['episode'].parent.name / plan['episode'].name
         try:
             result = run_episode(attempt, **options, init_mode='static' if mode == 'static-zupt' else 'dynamic',
                                  zupt=mode == 'static-zupt')
@@ -382,7 +385,7 @@ def run_initialization_policy(plan, options):
             break
     selected = attempts[-1]['mode'] if result['status'] == 'done' else None
     selection = dict(policy=policy, selected_mode=selected, attempts=attempts)
-    path = plan['session'] / base / plan['episode'].parent.name / plan['episode'].name / 'fallback_selection.json'
+    path = artifact_root / base / plan['episode'].parent.name / plan['episode'].name / 'fallback_selection.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     import os
     temporary = path.with_name(f'.{path.name}-{uuid4().hex}')
@@ -413,7 +416,7 @@ def run_with_policy(plan, options):
     if result['status'] in ('failed_quality', 'failed') and not options.get('prepare_only'):
         retry_plan = dict(plan)
         base = plan.get('output_family') or ('vio_raw' if plan.get('input_mode') == 'raw' else 'vio')
-        retry_plan['output'] = plan['session'] / (base + '_zupt') / plan['episode'].parent.name / plan['episode'].name
+        retry_plan['output'] = plan.get('artifact_root', plan['session']) / (base + '_zupt') / plan['episode'].parent.name / plan['episode'].name
         try:
             result = run_episode(retry_plan, **{**options, 'zupt': True})
         except Exception as exc:

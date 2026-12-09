@@ -11,13 +11,14 @@ from humancoin_datasets.upload_data.readme_upload.check_load import validate_dat
 from humancoin_datasets.upload_data.jingdong.tasks import sync_task
 
 
-def plan(batch, destination):
+def plan(batch, destination, *, episode_pattern=r"instance-[A-Za-z0-9]+"):
     batch = Path(batch).expanduser().resolve()
     destination = prefix(destination)
     sessions = ([batch] if (batch / "meta/info.json").is_file() else
-                sorted(path for path in batch.glob("instance-*") if path.is_dir()))
+                sorted(path for path in batch.iterdir()
+                       if path.is_dir() and re.fullmatch(episode_pattern, path.name)))
     if not sessions:
-        raise ValueError(f"No instance directories found: {batch}")
+        raise ValueError(f"No matching episode directories found: {batch}")
     items = []
     for session in sessions:
         if session.is_symlink():
@@ -31,7 +32,7 @@ def plan(batch, destination):
                 raise ValueError(f"Invalid area or common_task_name in {annotation}")
         if not task.endswith("_task"):
             raise ValueError(f"Expected a common_task_name ending in _task: {annotation}")
-        if not re.fullmatch(r"instance-[A-Za-z0-9]+", session.name):
+        if not re.fullmatch(episode_pattern, session.name):
             raise ValueError(f"Invalid instance name: {session.name}")
         info = json.loads((session / "meta/info.json").read_text(encoding="utf-8"))
         camera = info["features"]["observation.images.head_left_rectified"]
@@ -58,7 +59,9 @@ def plan(batch, destination):
     return items
 
 
-def main(argv=None):
+def main(argv=None, *, episode_pattern=r"instance-[A-Za-z0-9]+",
+         source_prefix="ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/jingdong/202611/",
+         exclude=("annotation/argus",)):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch-dir", required=True, type=Path)
     parser.add_argument("--destination", required=True, help="KS3 publication root")
@@ -66,14 +69,14 @@ def main(argv=None):
     parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--batch-id", help="Batch ID when batch-dir is not named batch_XXXXXXX")
-    parser.add_argument("--source-prefix", default="ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/jingdong/202611/",
+    parser.add_argument("--source-prefix", default=source_prefix,
                         help="Original instance root for the final path CSV")
     args = parser.parse_args(argv)
     from humancoin_datasets.download_data.base.batch import batch_name
     inferred = args.batch_dir.name if args.batch_dir.name.startswith('batch_') else args.batch_dir.parent.name
     batch = batch_name(args.batch_id or inferred)
     # Build the whole batch plan before any remote writes.
-    items = plan(args.batch_dir, args.destination)
+    items = plan(args.batch_dir, args.destination, episode_pattern=episode_pattern)
     for item in items:
         print(f'{item["local"]} -> {item["destination"]}', flush=True)
     if args.dry_run:
@@ -92,7 +95,7 @@ def main(argv=None):
             item["info"] = json.loads((local / "meta/info.json").read_text(encoding="utf-8"))
             validate_dataset_load(local, "HumanCOIN/" + local.name, item["info"])
             result.update(client.upload_directory(local, item["destination"], recursive_copy=True,
-                                                  exclude=("annotation/argus",)))
+                                                  exclude=exclude))
             result["status"] = "done"
         except Exception as error:
             failed += 1
