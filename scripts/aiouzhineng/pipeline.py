@@ -143,23 +143,26 @@ def write_completed_csv(path, rows):
     try:
         with temporary.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
-            writer.writerow(["原始数据路径", "上传路径"])
+            # Same headers as Jingdong final_batch_csv.
+            writer.writerow(["原始数据路径", "最终数据路径"])
             writer.writerows(rows)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def publish_completed_csv(client, report, batch_id, source_root, paths, results):
+def publish_completed_csv(client, report, batch_id, destination, paths, results):
+    """Publish finished uploads under destination/final_batch_csv/ (Jingdong name)."""
     local = report / (batch_id + "_completed.csv")
-    rows = completed_rows(paths, results)
+    # Only rows that actually landed on KS3, matching Jingdong final CSV semantics.
+    rows = [(source, dest) for source, dest in completed_rows(paths, results) if dest]
     write_completed_csv(local, rows)
-    uri = source_root + "batch_csv_completed/" + batch_id + ".csv"
+    uri = prefix(destination) + "final_batch_csv/" + batch_id + ".csv"
     client.copy(str(local), uri)
     matches = [item for item in client.objects(uri) if item["uri"] == uri]
     if len(matches) != 1 or matches[0]["size"] != local.stat().st_size:
-        raise RuntimeError("Completed batch CSV size verification failed: " + uri)
-    print(f"Completed CSV verified: {uri} ({len(rows)} rows)", flush=True)
+        raise RuntimeError("Final batch CSV size verification failed: " + uri)
+    print(f"Final batch CSV verified: {uri} ({len(rows)} rows)", flush=True)
     return uri
 
 
@@ -697,19 +700,19 @@ def main(argv=None):
                     batch=args.batch_id, total=len(paths), processed=len(results),
                     done=sum(r["status"] == "done" for r in results),
                     skipped=sum(r["status"] != "done" for r in results), results=results))
-                # Refresh KS3 progress after each episode so batch_csv_completed
+                # Refresh KS3 progress after each episode so final_batch_csv
                 # shows finished uploads before the whole batch ends.
                 try:
-                    publish_completed_csv(client, report, args.batch_id, args.source, paths, results)
+                    publish_completed_csv(client, report, args.batch_id, args.destination, paths, results)
                 except Exception as error:
-                    print(f"Completed CSV upload failed: {error}", flush=True)
+                    print(f"Final batch CSV upload failed: {error}", flush=True)
         skipped = sum(result["status"] != "done" for result in results)
         if skipped:
             print(f"Skipped {skipped} episodes. Recorded in {args.report_root / 'errors.jsonl'}", flush=True)
         try:
-            publish_completed_csv(client, report, args.batch_id, args.source, paths, results)
+            publish_completed_csv(client, report, args.batch_id, args.destination, paths, results)
         except Exception as error:
-            print(f"Completed CSV upload failed: {error}", flush=True)
+            print(f"Final batch CSV upload failed: {error}", flush=True)
             return 1
         return int(bool(skipped))
 
