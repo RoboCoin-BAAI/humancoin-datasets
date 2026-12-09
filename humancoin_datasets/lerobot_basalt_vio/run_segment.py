@@ -24,7 +24,12 @@ from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, "/home/zy/humancoin-datasets")
 sys.path.insert(0, "/home/zy/humancoin-datasets/third_party/Multi-Frequency-LeRobot")
-from format_convert.aiou.stereo import _usable_rectified_pinhole  # noqa: E402
+from format_convert.aiou.stereo import (  # noqa: E402
+    CANONICAL_RECTIFIED_SIZE,
+    _usable_rectified_pinhole,
+    crop_maps_to_fixed,
+)
+from humancoin_datasets.lerobot_stereo_rectification.L1.compute import crop_output_maps  # noqa: E402
 from humancoin_datasets.stereo_rectification.equidistant import EquidistantCameraModel  # noqa: E402
 
 HOME = Path.home()
@@ -117,7 +122,9 @@ def rectify(K0, D0, K1, D1, R, T, size):
     params, replaced = _usable_rectified_pinhole(params, size, K0, K1, T.reshape(3, 1))
     maps = [m.generate_stereo_remap(params[f"R{i}"], params[f"P{i}"], *size)
             for i, m in enumerate((m0, m1), 1)]
-    # Match convert: keep raw sensor resolution (no valid-region crop).
+    maps, params, size, _roi = crop_output_maps(maps, params, size)
+    maps, params, size, _roi = crop_maps_to_fixed(
+        maps, params, size, _roi, CANONICAL_RECTIFIED_SIZE)
     return params, maps, size, replaced
 
 

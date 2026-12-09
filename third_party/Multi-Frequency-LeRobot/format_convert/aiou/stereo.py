@@ -1,7 +1,7 @@
 """Undistort and stereo-rectify the aiouszhineng head pair.
 
-Keeps the raw sensor resolution (no valid-region crop). Remap may leave
-black borders at the edges after fisheye stereo rectification.
+Valid-region crop first, then a fixed 2048x1310 canvas — the smallest
+crop observed on this batch — so every published folder shares one size.
 """
 
 import json
@@ -17,7 +17,12 @@ for _parent in Path(__file__).resolve().parents:
 else:
     raise RuntimeError("humancoin_datasets is not above this file")
 
+from humancoin_datasets.lerobot_stereo_rectification.L1.compute import crop_output_maps
 from humancoin_datasets.stereo_rectification.equidistant import EquidistantCameraModel
+from humancoin_datasets.stereo_rectification.rectify_video import crop_remap_maps
+
+# Smallest valid-region crop seen in this batch's VIO logs (2048x1310).
+CANONICAL_RECTIFIED_SIZE = (2048, 1310)
 
 LEFT_ID = "EgoCentric_Camera_0"
 RIGHT_ID = "EgoCentric_Camera_1"
@@ -103,24 +108,50 @@ def calibration(source):
     baseline = float(-p2[0, 3] / p2[0, 0])
     if not 0.02 <= baseline <= 0.20:
         raise ValueError(f"Stereo baseline {baseline:.4f} m is outside the head-camera range")
+    input_size = size
     maps = [model.generate_stereo_remap(params[f"R{index}"], params[f"P{index}"], *size)
             for index, model in enumerate(models, 1)]
     for index, pair in enumerate(maps, 1):
-        covered = _map_coverage(pair, size)
+        covered = _map_coverage(pair, input_size)
         if covered < 0.5:
             raise ValueError(f"Eye {index} remap covers {covered:.1%} of the source frame")
-    # Keep the original WxH so published folders match the raw sensor size.
-    width, height = size
-    output_roi = (0, 0, width, height)
+    maps, params, size, output_roi = crop_output_maps(maps, params, size)
+    maps, params, size, output_roi = crop_maps_to_fixed(
+        maps, params, size, output_roi, CANONICAL_RECTIFIED_SIZE)
     transform = np.eye(4)
     transform[:3, :3] = rotation
     transform[:3, 3] = translation.reshape(3)
-    return dict(params=params, maps=maps, input_size=size, size=size,
+    return dict(params=params, maps=maps, input_size=input_size, size=size,
                 output_roi=output_roi, fps=fps, baseline_m=baseline,
                 left_id=LEFT_ID, right_id=RIGHT_ID, balance=0.0,
                 pinhole_replaced=replaced, left_to_right=transform,
                 source_intrinsics={"left": left_k, "right": right_k},
                 source_distortion={"left": left_d, "right": right_d})
+
+
+def crop_maps_to_fixed(maps, params, size, output_roi, target=CANONICAL_RECTIFIED_SIZE):
+    """Center-crop an already valid-region-cropped remap to a fixed even WxH."""
+    target_width, target_height = target
+    width, height = size
+    if target_width % 2 or target_height % 2:
+        raise ValueError("Canonical rectified size must be even")
+    if width < target_width or height < target_height:
+        raise ValueError(
+            f"Valid-region crop {width}x{height} is smaller than canonical "
+            f"{target_width}x{target_height}")
+    dx = (width - target_width) // 2
+    dy = (height - target_height) // 2
+    inner = (dx, dy, dx + target_width, dy + target_height)
+    maps = [crop_remap_maps(*pair, inner) for pair in maps]
+    params = {key: value.copy() for key, value in params.items()}
+    for key in ("P1", "P2"):
+        params[key][0, 2] -= dx
+        params[key][1, 2] -= dy
+    params["Q"][0, 3] += dx
+    params["Q"][1, 3] += dy
+    x0, y0, _, _ = output_roi
+    output_roi = (x0 + dx, y0 + dy, x0 + dx + target_width, y0 + dy + target_height)
+    return maps, params, (target_width, target_height), output_roi
 
 
 def _projection_usable(projection, size):

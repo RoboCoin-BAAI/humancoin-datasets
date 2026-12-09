@@ -438,6 +438,8 @@ def convert(source, output_dir, ffmpeg):
             raise ValueError(f"Output camera name is not canonical: {key}")
     annotation = json.loads(annotation_path.read_text(encoding="utf-8"))
     stereo = calibration(source)
+    print(f"Rectified size {stereo['size'][0]}x{stereo['size'][1]} "
+          f"(input {stereo['input_size'][0]}x{stereo['input_size'][1]})", flush=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f".{source.name}-raw-", dir=output_dir))
     stages = []
@@ -595,7 +597,7 @@ def _write_segment(source, annotation, stage, final, index, total,
     write_json(stage / "calibrations/source_geometry.json", dict(
         source_video="equidistant head stereo extracted from mcap, then undistorted, rectified, and split",
         distortion_model="equidistant",
-        rectification="L1 EquidistantCameraModel.stereo_rectify, balance 0, full-frame (no valid-region crop)",
+        rectification="L1 EquidistantCameraModel.stereo_rectify, balance 0, valid-region crop then 2048x1310",
         segment_s=SEGMENT_S, tail_s=TAIL_S,
         segment_index=index, segment_count=total,
         source_time_start_s=float(timestamps[0]), source_time_end_s=float(timestamps[-1]),

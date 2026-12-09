@@ -87,7 +87,7 @@ def write_base_calibrations(segment: Path, raw: Path, info: dict, imu_times: np.
     write_json(calib / "source_geometry.json", dict(
         source_video="equidistant head stereo extracted from mcap, then undistorted, rectified, and split",
         distortion_model="equidistant",
-        rectification="L1 EquidistantCameraModel.stereo_rectify, balance 0, full-frame (no valid-region crop)",
+        rectification="L1 EquidistantCameraModel.stereo_rectify, balance 0, valid-region crop then 2048x1310",
         source_time_start_s=t0, source_time_end_s=t1,
         transform="X_right = R @ X_left + T",
         source_translation_unit="millimeters",
