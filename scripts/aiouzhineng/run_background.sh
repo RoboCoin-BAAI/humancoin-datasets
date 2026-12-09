@@ -9,7 +9,7 @@ log_file="$log_dir/pipeline_$run_id.log"
 pid_file="$log_dir/pipeline_$run_id.pid"
 
 if [ "$#" -eq 0 ]; then
-    echo "Usage: bash scripts/aiouzhineng/run_background.sh --batch-id 1 --keep-local"
+    echo "Usage: bash scripts/aiouzhineng/run_background.sh --batch-id 1 --delete-local"
     exit 1
 fi
 

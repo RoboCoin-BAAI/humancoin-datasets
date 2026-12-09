@@ -697,6 +697,12 @@ def main(argv=None):
                     batch=args.batch_id, total=len(paths), processed=len(results),
                     done=sum(r["status"] == "done" for r in results),
                     skipped=sum(r["status"] != "done" for r in results), results=results))
+                # Refresh KS3 progress after each episode so batch_csv_completed
+                # shows finished uploads before the whole batch ends.
+                try:
+                    publish_completed_csv(client, report, args.batch_id, args.source, paths, results)
+                except Exception as error:
+                    print(f"Completed CSV upload failed: {error}", flush=True)
         skipped = sum(result["status"] != "done" for result in results)
         if skipped:
             print(f"Skipped {skipped} episodes. Recorded in {args.report_root / 'errors.jsonl'}", flush=True)
