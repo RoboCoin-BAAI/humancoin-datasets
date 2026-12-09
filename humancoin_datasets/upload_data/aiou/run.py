@@ -51,7 +51,10 @@ def _classify(session, destination):
             return None, f"Invalid area or common_task_name in {annotation}"
     if not task.endswith("_task"):
         return None, f"Expected a common_task_name ending in _task: {annotation}"
+    # Same fallback as main Jingdong upload: Argus may leave task_name null.
     name = labels.get("task_name")
+    if name is None:
+        name = "other_task"
     if not isinstance(name, str) or not name.strip():
         return None, f"Invalid task_name in {annotation}"
     name = re.sub(r"[\s-]+", "_", name.strip().lower())
@@ -120,7 +123,7 @@ def main(argv=None):
         try:
             validate_dataset_load(local, "HumanCOIN/" + local.name, item["info"])
             result.update(client.upload_directory(local, item["destination"], recursive_copy=True,
-                                                  exclude=("annotation/argus",)))
+                                                  exclude=("annotation/argus", "vio", "calibrations")))
             result["status"] = "done"
         except Exception as error:
             failed += 1

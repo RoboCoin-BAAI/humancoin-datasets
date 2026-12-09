@@ -311,36 +311,44 @@ def align(clocks, values, timestamps, sensor_id):
 
 
 def task_ids(annotation, timestamps):
-    subtasks = annotation.get("subtasks") or []
-    if not subtasks:
-        raise ValueError("Episode annotation has no subtasks")
-    ordered = sorted(subtasks, key=lambda item: item["sequence_id"])
+    """Assign per-frame task ids from source subtasks.
+
+    Match Jingdong convert policy: do not reject the episode for empty,
+    overlapping, or incomplete subtask intervals. Skip unusable rows; later
+    overlapping labels overwrite earlier ones; uncovered frames fall back to
+    the nearest labeled task (or a single empty task like Jingdong).
+    """
+    ordered = []
     spans, texts = [], []
-    previous_end = None
-    for item in ordered:
+    for item in sorted(annotation.get("subtasks") or [], key=lambda row: row["sequence_id"]):
         text = item.get("description") or ""
         if not re.findall(r"[A-Za-z]+", text):
-            raise ValueError("Subtask has no English action text")
+            # Jingdong skips converting a segment with no English action text by
+            # failing that path; here one bad row must not discard the episode.
+            continue
         start = int(item["start_timestamp"]) * 1e-9
         end = int(item["end_timestamp"]) * 1e-9
-        if end <= start or (previous_end is not None and start < previous_end):
-            raise ValueError("Subtask intervals are empty or overlapping")
-        previous_end = end
+        if not (math.isfinite(start) and math.isfinite(end)) or end <= start:
+            continue
+        ordered.append(item)
         spans.append((start, end))
         texts.append(text)
+    if not spans:
+        # Jingdong writes a single empty task id for every frame.
+        return [""], np.zeros(len(timestamps), dtype=np.int64), ordered
     tasks = list(dict.fromkeys(texts))
     ids = np.full(len(timestamps), -1, dtype=np.int64)
     for (start, end), text in zip(spans, texts):
         selected = (timestamps >= start) & (timestamps < end)
         ids[selected] = tasks.index(text)
-    # The recording starts before the first label and can end after the last one.
+    # Edges and gaps between labels stay labeled, including when intervals overlap.
     ids[timestamps < spans[0][0]] = tasks.index(texts[0])
     ids[timestamps >= spans[-1][1]] = tasks.index(texts[-1])
     for index in range(len(spans) - 1):
         gap = (timestamps >= spans[index][1]) & (timestamps < spans[index + 1][0])
         ids[gap] = tasks.index(texts[index + 1])
     if np.any(ids < 0):
-        raise ValueError("Subtasks do not cover every frame")
+        ids[ids < 0] = tasks.index(texts[0])
     return tasks, ids, ordered
 
 
