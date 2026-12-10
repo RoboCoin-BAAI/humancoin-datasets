@@ -612,10 +612,9 @@ def numeric_stats(values: np.ndarray) -> dict:
             "std": values.std(axis=0).astype(float).tolist(),
             "count": [int(values.shape[0])],
         }
-    mins, maxs, means, stds, counts = [], [], [], [], []
+    mins, maxs, means, stds = [], [], [], []
     for column in np.atleast_2d(values).T:
         finite = column[np.isfinite(column)]
-        counts.append(int(finite.size))
         if finite.size == 0:
             mins.append(None)
             maxs.append(None)
@@ -626,7 +625,8 @@ def numeric_stats(values: np.ndarray) -> dict:
         maxs.append(float(finite.max()))
         means.append(float(finite.mean()))
         stds.append(float(finite.std()))
-    return {"min": mins, "max": maxs, "mean": means, "std": stds, "count": counts}
+    # LeRobot stores one sample count per feature, even when values are missing.
+    return {"min": mins, "max": maxs, "mean": means, "std": stds, "count": [len(values)]}
 
 
 def rate(times: np.ndarray) -> float:
