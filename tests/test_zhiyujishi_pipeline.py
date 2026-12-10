@@ -183,17 +183,25 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
     assert list(csv.reader(io.StringIO(objects[final_csv].decode("utf-8-sig"))))[1:] == [
         [sources[ids[0]], targets[ids[0]]]
     ]
-    record_path = reports / batch / f"{ids[0]}.json"
-    old_record = json.loads(record_path.read_text())
-    old_record["upload"]["destination_uri"] = group + f"{ids[0]}/"
-    record_path.write_text(json.dumps(old_record))
-    objects[targets[ids[0]] + pipeline.IMUCAM_PATH] = b"backfilled calibration"
-    failure = json.loads((reports / batch / f"{ids[1]}.json").read_text())["failure"]
+    second_record_path = reports / batch / f"{ids[1]}.json"
+    failure = json.loads(second_record_path.read_text())["failure"]
     assert failure["stage"] == "annotate"
     events.clear()
     assert pipeline.main(args) == 1
-    assert events == [("client", None), ("remote-check", group)]
-    assert json.loads(record_path.read_text())["upload"]["destination_uri"] == targets[ids[0]]
+    assert events == [("client", None)]
+
+    info_path = output_root / batch / ids[1] / "meta/info.json"
+    info_bytes = info_path.read_bytes()
+    info = json.loads(info_bytes)
+    info["features"][pipeline.STEREO_KEYS[0]]["shape"] = [1180, 1920, 3]
+    info_path.write_text(json.dumps(info))
+    events.clear()
+    assert pipeline.main([*args, "--retry-annotation"]) == 1
+    assert events == [("client", None)]
+    failure = json.loads(second_record_path.read_text())["failure"]
+    assert failure["stage"] == "load" and "1600x900" in failure["error"]
+    assert json.loads(info_path.read_text()) == info
+    info_path.write_bytes(info_bytes)
 
     fail_annotation = False
     events.clear()
@@ -206,6 +214,21 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
     ]
 
     client.corrupt_csv = False
+    published = objects[final_csv]
+    record_path = reports / batch / f"{ids[0]}.json"
+    record_bytes = record_path.read_bytes()
+    for legacy_target in (group + f"{ids[0]}/", targets[ids[0]].replace("1600x900", "1920x1180")):
+        record = json.loads(record_bytes)
+        record["upload"]["destination_uri"] = legacy_target
+        record_path.write_text(json.dumps(record))
+        events.clear()
+        assert pipeline.main([*args, "--delete-local"]) == 1
+        assert events == [("client", None)]
+        assert json.loads(record_path.read_text()) == record
+        assert objects[final_csv] == published
+        assert all((root / batch / name).exists() for root in (raw_root, output_root) for name in ids)
+    record_path.write_bytes(record_bytes)
+
     bad_key = targets[ids[1]] + "meta/info.json"
     content = objects.pop(bad_key)
     assert pipeline.main([*args, "--delete-local"]) == 1

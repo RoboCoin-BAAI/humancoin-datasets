@@ -13,7 +13,7 @@ HEADERS = ('原始数据路径', '最终数据路径')
 
 def read_mapping(path, root):
     rows = []
-    seen_sources, seen_names = set(), set()
+    seen_names = set()
     with Path(path).open(encoding='utf-8-sig', newline='') as stream:
         reader = csv.DictReader(stream)
         if reader.fieldnames != list(HEADERS):
@@ -32,9 +32,8 @@ def read_mapping(path, root):
             name = final.rstrip('/').rsplit('/', 1)[-1]
             if not final.startswith(prefix(root)):
                 raise ValueError(f'Final path outside --source on row {line}')
-            if source in seen_sources or name in seen_names:
-                raise ValueError(f'Duplicate source or local directory on row {line}')
-            seen_sources.add(source)
+            if name in seen_names:
+                raise ValueError(f'Duplicate local directory on row {line}')
             seen_names.add(name)
             rows.append(dict(original_path=source, final_path=final, local_name=name))
     if not rows:

@@ -16,19 +16,7 @@ from humancoin_datasets.upload_data.readme_upload.check_load import validate_dat
 STEREO_KEYS = ("observation.images.head_left_rectified", "observation.images.head_right_rectified")
 RAW_ANNOTATION = "annotation/raw_episode_000000_structured.json"
 FINAL_ANNOTATION = "annotation/episode_000000_structured.json"
-IMUCAM_PATH = "calibrations/camera_imu-camchain-imucam.yaml"
 DESTINATION = "ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/"
-OLD_GROUP = re.compile(r"l1_[a-z0-9_]+_1920x(?:1168|1180)_[^/]+")
-
-
-def resolution_receipt_uri(root, recording_id):
-    return f"{root}resolution_1600x900/{recording_id}.json"
-
-
-def resized_group(group):
-    task, _, fps, views = group.rsplit("_", 3)
-    width, height = RESOLUTION
-    return f"{task}_{width}x{height}_{fps}_{views}"
 
 
 def read_metadata(path):

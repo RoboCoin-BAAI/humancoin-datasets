@@ -1,0 +1,106 @@
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from humancoin_datasets.download_data.downloader import RECEIPT
+from humancoin_datasets.download_data_gpu.base.batch import read_mapping
+from humancoin_datasets.upload_data.wujiedongli import run
+from scripts.wujiedongli import pipeline
+
+
+@pytest.mark.parametrize("failure", [None, "load", "annotation"])
+def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeypatch, failure):
+    batch = "batch_0000002"
+    args = SimpleNamespace(raw_root=tmp_path / "raw", output_root=tmp_path / "output",
+                           report_root=tmp_path / "report", ffmpeg="ffmpeg", model="qwen3.7-plus", sample_fps=1,
+                           cap=0, workers=2, jobs=1, ks3_tool=None, ks3_config=None,
+                           destination=run.DESTINATION, delete_local=True)
+    source = run.SOURCE + "task-129/"
+    raw = args.raw_root / batch / "task-129"
+    converted = args.output_root / batch
+    first_episode = converted / "task-129-episode_000000"
+    objects = {}
+    loaded, annotated = [], []
+
+    def write(path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    class Downloader:
+        def __init__(self, *args):
+            pass
+
+        def download(self, uri):
+            assert uri == source
+            info = raw / "meta/info.json"
+            write(info, {"total_episodes": 2})
+            write(raw / RECEIPT, {"source": uri, "files": {"meta/info.json": info.stat().st_size}})
+            return SimpleNamespace(path=raw)
+
+    def stage(command, log_path, *, cwd):
+        if command[1] == str(pipeline.CONVERTER):
+            assert "--resume" in command
+            features = {key: dict(dtype="video", shape=[1080, 1920, 3], fps=30) for key in run.STEREO_KEYS}
+            for index in range(2):
+                meta = converted / f"task-129-episode_{index:06d}/meta"
+                write(meta / "info.json", dict(codebase_version="v2.1", total_episodes=1, features=features))
+                write(meta / "episodes.jsonl", dict(episode_index=0))
+        elif command[1] == "-m":
+            assert command[2] == "humancoin_datasets.upload_data.readme_upload.check_load"
+            assert command[-2:] == ["--mode", "sampled"]
+            sample = Path(command[command.index("--dataset") + 1])
+            assert (sample / "meta/info.json").is_file() and not annotated
+            if failure == "load" and sample != first_episode:
+                raise RuntimeError("HumanCoin failed to load the dataset")
+            loaded.append(sample)
+        else:
+            assert command[1] == str(pipeline.ARGUS)
+            assert command[-3:] == ["--cap", "0", "--retry-once"]
+            annotation = Path(command[command.index("--output") + 1])
+            assert len(loaded) == 2 and annotation.parent.parent in loaded
+            if failure == "annotation" and annotation.parent.parent.name == "task-129-episode_000001":
+                raise RuntimeError("Argus failed")
+            annotated.append(annotation.parent.parent)
+            area = "study_room" if annotation.parent.parent == first_episode else "retail_store"
+            write(annotation, dict(scene_classification={"area": area}, common_task_name="organize_task",
+                                   task_name="organize desk"))
+
+    class Client:
+        def upload_directory(self, sample, target, **kwargs):
+            assert raw.is_dir() and first_episode.is_dir()
+            assert len(annotated) == 2 and sample in annotated
+            sizes = pipeline.file_sizes(sample)
+            return {"files": len(sizes), "file_sizes": sizes}
+
+        def copy(self, source, target):
+            assert raw.is_dir() and first_episode.is_dir()
+            if source.startswith("ks3://"):
+                Path(target).write_bytes(objects[source])
+            else:
+                objects[target] = Path(source).read_bytes()
+
+    monkeypatch.setattr(pipeline, "KS3Downloader", Downloader)
+    monkeypatch.setattr(pipeline, "run_logged_command", stage)
+    def unexpected_load(*args, **kwargs):
+        pytest.fail("The pipeline should load converted episodes once before annotation")
+
+    monkeypatch.setattr(run, "validate_dataset_load", unexpected_load)
+    if failure:
+        with pytest.raises(RuntimeError, match="failed before upload"):
+            pipeline.run_batch(batch, [source], args, Client())
+        assert raw.is_dir() and first_episode.is_dir() and not objects
+        assert annotated == ([] if failure == "load" else [first_episode])
+        return
+
+    pipeline.run_batch(batch, [source], args, Client())
+    assert not raw.exists() and not list(converted.glob("task-*"))
+    csv_path = args.output_root / "final_batch_csv" / f"{batch}.csv"
+    rows = read_mapping(csv_path, args.destination)
+    assert [row["original_path"] for row in rows] == [source, source]
+    assert {row["local_name"] for row in rows} == {
+        "l1_study_room_organize_desk_task-129_episode_000000",
+        "l1_retail_store_organize_desk_task-129_episode_000001",
+    }
+    assert objects == {args.destination + f"final_batch_csv/{batch}.csv": csv_path.read_bytes()}

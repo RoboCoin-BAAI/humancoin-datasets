@@ -80,6 +80,11 @@ def read_calibration(chunk):
         size = tuple(int(v) for v in calibration.attrib["size"].split())
         fx, fy = map(float, calibration.attrib["focal_length"].split())
         cx, cy = map(float, calibration.attrib["principal_point"].split())
+        radius_limit = calibration.get("undistortion_limit")
+        if radius_limit is not None:
+            radius_limit = float(radius_limit)
+            if not np.isfinite(radius_limit) or radius_limit <= 0:
+                raise ValueError(f"Invalid rgb-{side} undistortion limit")
         k = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1.]])
         d = np.array([float(v) for v in calibration.attrib["radial_distortion"].split()])
         r = np.array([float(v) for v in rig.attrib["rowMajorRotationMat"].split()]).reshape(3, 3)
@@ -90,15 +95,64 @@ def read_calibration(chunk):
                 or not np.allclose(r.T @ r, np.eye(3), atol=1e-5)
                 or not np.isclose(np.linalg.det(r), 1, atol=1e-5)):
             raise ValueError(f"Invalid rgb-{side} calibration")
-        cameras.append((k, d[:4], r, t, size))
+        cameras.append((k, d[:4], r, t, size, radius_limit))
     if cameras[0][4] != cameras[1][4]:
         raise ValueError("Left/right calibrated image dimensions differ")
-    return cameras, device, digest
+    imucam_path = path.with_suffix(".imucam.yaml")
+    if imucam_path.is_symlink():
+        raise ValueError(f"Camera–IMU calibration must be a regular file: {imucam_path}")
+    imucam = None
+    if imucam_path.exists():
+        imucam = yaml.safe_load(imucam_path.read_text(encoding="utf-8"))
+        if not isinstance(imucam, dict):
+            raise ValueError(f"Expected a camera–IMU calibration mapping: {imucam_path}")
+    return cameras, device, digest, imucam
 
 
-def stereo_geometry(cameras):
-    k1, d1, left_r, left_t, size = cameras[0]
-    k2, d2, right_r, right_t, _ = cameras[1]
+def recorded_field_of_view(path, count):
+    """Detect the persistent, nearly black aperture connected to the frame edges."""
+    capture = cv2.VideoCapture(str(path))
+    peak = None
+    try:
+        for frame in np.linspace(0, count - 1, min(count, 9), dtype=int):
+            capture.set(cv2.CAP_PROP_POS_FRAMES, int(frame))
+            ok, image = capture.read()
+            if not ok:
+                raise ValueError(f"Cannot decode aperture sample {frame}: {path}")
+            blue, green, red = cv2.split(image)
+            brightest = cv2.max(cv2.max(blue, green), red)
+            peak = brightest if peak is None else cv2.max(peak, brightest)
+    finally:
+        capture.release()
+
+    dark = cv2.inRange(peak, 0, 10)
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((9, 9), dtype=np.uint8))
+    _, labels = cv2.connectedComponents(dark)
+    edge_labels = np.unique(np.concatenate((labels[0], labels[-1], labels[:, 0], labels[:, -1])))
+    occluded = np.isin(labels, edge_labels[edge_labels != 0])
+    height, width = peak.shape
+    if occluded[height // 4:3 * height // 4, width // 4:3 * width // 4].any():
+        # A dark scene that reaches the center does not identify the physical aperture.
+        return np.ones_like(peak)
+    return cv2.erode((~occluded).astype(np.uint8), np.ones((17, 17), dtype=np.uint8))
+
+
+def common_rectified_crop(valid):
+    """Find the largest centered, even-sized crop at the source aspect ratio."""
+    height, width = valid.shape
+    invalid = cv2.integral((~valid).astype(np.uint8), sdepth=cv2.CV_32S)
+    for crop_height in range(height - height % 2, 1, -2):
+        crop_width = min(width - width % 2, max(2, 2 * round(crop_height * width / height / 2)))
+        left, top = (width - crop_width) // 2, (height - crop_height) // 2
+        right, bottom = left + crop_width, top + crop_height
+        if invalid[bottom, right] + invalid[top, left] == invalid[top, right] + invalid[bottom, left]:
+            return left, top, right, bottom
+    raise ValueError("No common valid rectified stereo crop")
+
+
+def stereo_geometry(cameras, source_masks):
+    k1, d1, left_r, left_t, size, _ = cameras[0]
+    k2, d2, right_r, right_t, _, _ = cameras[1]
     # Rig maps the common reference into each camera; verified on source stereo images.
     rotation = right_r @ left_r.T
     translation = right_t - rotation @ left_t
@@ -112,26 +166,81 @@ def stereo_geometry(cameras):
             or p1[0, 0] <= 0 or p2[0, 3] >= 0 or abs(p2[1, 3]) > 1e-6
             or not np.allclose(r2 @ rotation, r1, atol=1e-5)):
         raise ValueError("Expected horizontal stereo with positive disparity")
-    maps = [cv2.fisheye.initUndistortRectifyMap(k, d, r, p, size, cv2.CV_32FC1)
-            for (k, d, _, _, _), r, p in zip(cameras, (r1, r2), (p1, p2))]
     width, height = size
-    valid = [(x >= 2) & (x < width - 2) & (y >= 2) & (y < height - 2) for x, y in maps]
-    rows = np.flatnonzero((valid[0] & valid[1]).all(axis=1))
-    if len(rows) < 2 or np.any(np.diff(rows) != 1):
-        raise ValueError("No contiguous common valid crop spanning the image width")
-    top, bottom = int(rows[0]), int(rows[0]) + len(rows) - len(rows) % 2
-    p1[1, 2] -= top
-    p2[1, 2] -= top
-    q[1, 3] += top
-    maps = [cv2.convertMaps(x[top:bottom], y[top:bottom], cv2.CV_16SC2) for x, y in maps]
+    maps, valid = [], np.ones((height, width), dtype=bool)
+    for (k, d, _, _, _, radius_limit), r, p, source_mask in zip(cameras, (r1, r2), (p1, p2), source_masks):
+        x, y = cv2.fisheye.initUndistortRectifyMap(k, d, r, p, size, cv2.CV_32FC1)
+        maps.append((x, y))
+        valid &= (x >= 2) & (x < width - 2) & (y >= 2) & (y < height - 2)
+        valid &= cv2.remap(source_mask, x, y, cv2.INTER_NEAREST) != 0
+        if radius_limit is not None:
+            radius_squared = ((x - k[0, 2]) / k[0, 0]) ** 2 + ((y - k[1, 2]) / k[1, 1]) ** 2
+            valid &= radius_squared <= radius_limit ** 2
+    left, top, right, bottom = common_rectified_crop(valid)
+    for projection in (p1, p2):
+        projection[:2, 2] -= [left, top]
+    q[:2, 3] += [left, top]
+    maps = [cv2.convertMaps(x[top:bottom, left:right], y[top:bottom, left:right], cv2.CV_16SC2) for x, y in maps]
     transform = np.eye(4)
     transform[:3, :3], transform[:3, 3] = rotation, translation
     params = dict(R1=r1.tolist(), R2=r2.tolist(), P1=p1.tolist(), P2=p2.tolist(), Q=q.tolist(),
-                  left_to_right=transform.tolist(), crop_roi=[0, top, width, bottom],
-                  source_resolution=list(size), resolution=[width, bottom - top], balance=0.,
+                  left_to_right=transform.tolist(), crop_roi=[left, top, right, bottom],
+                  source_resolution=list(size), resolution=[right - left, bottom - top], balance=0.,
                   rig_convention="p_camera = R_rig @ p_reference + t_rig",
                   convention_status="inferred from XML and checked against stereo image correspondences")
     return params, maps
+
+
+def rectified_imucam_chain(chain, params, source_imucam):
+    imucam, transforms = {}, []
+    for i, (key, camera) in enumerate(chain.items(), 1):
+        source = source_imucam.get(key)
+        if not isinstance(source, dict):
+            raise ValueError(f"Missing {key} camera–IMU calibration")
+        transform = np.asarray(source.get("T_cam_imu"), dtype=float)
+        if (transform.shape != (4, 4) or not np.isfinite(transform).all()
+                or not np.allclose(transform[3], [0, 0, 0, 1], atol=1e-8, rtol=0)):
+            raise ValueError(f"Invalid {key}.T_cam_imu")
+        rotation = transform[:3, :3]
+        if (not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6, rtol=0)
+                or not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-6, rtol=0)):
+            raise ValueError(f"Invalid {key}.T_cam_imu rotation")
+        offset = source.get("timeshift_cam_imu")
+        if type(offset) not in (float, int) or not np.isfinite(offset):
+            raise ValueError(f"Invalid {key}.timeshift_cam_imu")
+        transform[:3] = np.asarray(params[f"R{i}"]) @ transform[:3]
+        transforms.append(transform)
+        imucam[key] = dict(camera, T_cam_imu=transform.tolist(), timeshift_cam_imu=offset)
+    left, right = transforms
+    if not np.allclose(np.asarray(chain["cam1"]["T_cn_cnm1"]) @ left, right, atol=1e-5, rtol=0):
+        raise ValueError("Camera–IMU transforms disagree with the rectified stereo geometry")
+    return imucam
+
+
+def write_camera_calibration(directory, params, source_imucam=None):
+    """Save Kalibr-style calibration for the exported frames."""
+    chain = {}
+    for i, feature in enumerate(CAMERAS.values()):
+        p = params[f"P{i + 1}"]
+        chain[f"cam{i}"] = dict(
+            camera_model="pinhole", distortion_model="radtan", distortion_coeffs=[0.0] * 4,
+            intrinsics=[p[0][0], p[1][1], p[0][2], p[1][2]], resolution=params["resolution"],
+            cam_overlaps=[1 - i], rostopic=f"/cam{i}/image_rect", video_feature=feature,
+        )
+    # The rectified optical frames share their axes; P2 encodes the negative baseline.
+    right_projection = params["P2"]
+    rectified_left_to_right = np.eye(4)
+    rectified_left_to_right[0, 3] = right_projection[0][3] / right_projection[0][0]
+    chain["cam1"]["T_cn_cnm1"] = rectified_left_to_right.tolist()
+
+    imucam = rectified_imucam_chain(chain, params, source_imucam) if source_imucam is not None else None
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "camera-camchain.yaml").write_text(yaml.safe_dump(chain, sort_keys=False), encoding="utf-8")
+    if imucam is not None:
+        (directory / "camera_imu-camchain-imucam.yaml").write_text(
+            yaml.safe_dump(imucam, sort_keys=False), encoding="utf-8",
+        )
+    return chain
 
 
 def read_video_timing(path):
@@ -199,14 +308,14 @@ def verify_stereo(paths, cameras, params, count):
             continue
         pixels = [np.array([points[i][m.queryIdx if i == 0 else m.trainIdx].pt for m in good],
                            dtype=float).reshape(-1, 1, 2) * 2 for i in (0, 1)]
-        normalized = [cv2.fisheye.undistortPoints(p, k, d).reshape(-1, 2)
-                      for p, (k, d, _, _, _) in zip(pixels, cameras)]
+        normalized = [cv2.fisheye.undistortPoints(p, *camera[:2]).reshape(-1, 2)
+                      for p, camera in zip(pixels, cameras)]
         _, mask = cv2.findEssentialMat(*normalized, np.eye(3), method=cv2.RANSAC, prob=.999, threshold=.002)
         if mask is None or mask.sum() < 20:
             continue
-        uv = [cv2.fisheye.undistortPoints(p, k, d, R=np.array(params[f"R{i}"]),
+        uv = [cv2.fisheye.undistortPoints(p, *camera[:2], R=np.array(params[f"R{i}"]),
                                         P=np.array(params[f"P{i}"])).reshape(-1, 2)
-              for i, (p, (k, d, _, _, _)) in enumerate(zip(pixels, cameras), 1)]
+              for i, (p, camera) in enumerate(zip(pixels, cameras), 1)]
         keep = mask.ravel().astype(bool)
         error = np.abs(uv[0][keep, 1] - uv[1][keep, 1])
         median, p95 = map(float, np.percentile(error, [50, 95]))
@@ -303,6 +412,10 @@ def write_sensors(chunk, stage, origin, last, preview):
             raise ValueError(f"Expected integer microsecond timestamps: {relative}")
         add(key, [row["t"] * 1000 for row in rows], [[row[c] for c in columns] for row in rows], names,
             source_file=relative, rectification_transform_applied=False)
+    features[MOTION_FEATURES["head_pose"]].update(
+        quaternion_order="xyzw",
+        coordinate_frame="supplier SLAM pose; tracked frame and transform direction unconfirmed",
+    )
 
     hand_path = chunk / "hand_tracking/hand_keypoints.jsonl"
     rows = [json.loads(line) for line in hand_path.read_text().splitlines() if line.strip()]
@@ -327,9 +440,7 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
         raise ValueError("Output must be separate from the raw chunk")
     if not np.isfinite(fps) or fps <= 0 or (max_frames is not None and max_frames < 2):
         raise ValueError("FPS must be positive; --max-frames must be at least 2")
-    cameras, device, calibration_digest = read_calibration(chunk)
-    params, maps = stereo_geometry(cameras)
-    params.update(calibration_device_id=device, calibration_sha256=calibration_digest)
+    cameras, device, calibration_digest, source_imucam = read_calibration(chunk)
     paths = [chunk / f"vst_{side}/vst_{side}_video.mp4" for side in CAMERAS]
     timing = [read_video_timing(path) for path in paths]
     if not np.array_equal(timing[0][0], timing[1][0]) or any(item[1] != cameras[0][4] for item in timing):
@@ -341,6 +452,9 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
     if (times[0] < chunk_info["start_timestamp_xrtime"] * 1000
             or times[-1] > chunk_info["end_timestamp_xrtime"] * 1000):
         raise ValueError("MP4 nanosecond capture times are outside the chunk microsecond clock range")
+    source_masks = [recorded_field_of_view(path, len(timing[0][0])) for path in paths]
+    params, maps = stereo_geometry(cameras, source_masks)
+    params.update(calibration_device_id=device, calibration_sha256=calibration_digest)
     verify_stereo(paths, cameras, params, len(times))
     origin, last = int(times[0]), int(times[-1])
     seconds, size = (times - origin) / 1e9, tuple(params["resolution"])
@@ -348,17 +462,19 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(mkdtemp(prefix=f".{output.name}.partial-", dir=output.parent))
     try:
+        directory = stage / "calibrations"
+        camchain = write_camera_calibration(directory, params, source_imucam)
+        (directory / "rectify_params.yaml").write_text(yaml.safe_dump(params, sort_keys=False), encoding="utf-8")
         features, stats = write_sensors(chunk, stage, origin, last, max_frames is not None)
-        for i, (side, path, remap) in enumerate(zip(CAMERAS, paths, maps), 1):
+        for i, (side, path, remap) in enumerate(zip(CAMERAS, paths, maps)):
             key = CAMERAS[side]
             relative = layout.DEFAULT_VIDEO_PATH.format(**EPISODE, video_key=key)
             print(f"Writing {side}: {len(times)} rectified frames at {size[0]}x{size[1]}", flush=True)
             video = write_video(path, stage / relative, remap, cameras[0][4], size, len(times), fps, ffmpeg)
-            p = params[f"P{i}"]
-            intrinsics = dict(fx=p[0][0], fy=p[1][1], cx=p[0][2], cy=p[1][2])
-            features[key] = dict(dtype="video", shape=[size[1], size[0], 3], names=["h", "w", "c"], fps=fps,
-                camera_model="pinhole", distortion_model="none", intrinsics=list(intrinsics.values()),
-                source_camera=f"rgb-{side}",
+            features[key] = dict(dtype="video", shape=[size[1], size[0], 3],
+                names=["height", "width", "channel"], fps=fps,
+                camera_model="pinhole", distortion_model="none", intrinsics=camchain[f"cam{i}"]["intrinsics"],
+                source_camera=f"rgb-{side}", calibration_path="calibrations/camera-camchain.yaml",
                 info={"video.fps": fps, "video.codec": video["codec"], "video.pix_fmt": video["pix_fmt"],
                       "video.width": size[0], "video.height": size[1], "video.channels": 3,
                       "video.is_depth_map": False, "has_audio": False})
@@ -367,7 +483,7 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
         pq.write_table(pa.table(dict(timestamp=seconds, frame_index=indices, episode_index=zeros,
                                     index=indices, task_index=zeros)), stage / layout.DEFAULT_INDEX_PATH.format(**EPISODE))
         info = layout.create_empty_dataset_info(fps, {**features, **layout.DEFAULT_FEATURES},
-                                                master_feature=CAMERAS["left"], robot_type="human_ego")
+                                                master_feature=CAMERAS["left"], robot_type="ego")
         info.update(codebase_version="v2.1", total_episodes=1, total_frames=len(times), total_tasks=1,
                     total_videos=2, splits={"train": "0:1"})
         write_json(stage / "meta/info.json", info)
@@ -375,9 +491,6 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
                           ("tasks", dict(task_index=0, task=task)),
                           ("episodes_stats", dict(episode_index=0, stats=stats))):
             (stage / f"meta/{name}.jsonl").write_text(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
-        directory = stage / "calibrations"
-        directory.mkdir()
-        (directory / "rectify_params.yaml").write_text(yaml.safe_dump(params, sort_keys=False), encoding="utf-8")
         if output.exists():
             raise FileExistsError(f"Refusing to overwrite: {output}")
         stage.rename(output)

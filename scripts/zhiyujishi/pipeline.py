@@ -25,14 +25,18 @@ from humancoin_datasets.upload_data.base.cleanup import cleanup
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.zhiyujishi.run import (
-    DESTINATION, FINAL_ANNOTATION, IMUCAM_PATH, OLD_GROUP, RAW_ANNOTATION, STEREO_KEYS,
-    plan as upload_plan, read_metadata, resized_group, resolution_receipt_uri,
+    DESTINATION, FINAL_ANNOTATION, RAW_ANNOTATION, STEREO_KEYS,
+    plan as upload_plan, read_metadata,
 )
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
 
 CONVERTER = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/zhiyujishi/convert_zhiyujishi.py"
 ARGUS = REPO / "third_party/argus/review/base/run.py"
+
+
+class UploadReceiptError(ValueError):
+    """The saved upload target does not match the current publication layout."""
 
 
 def batch_sources(csv_path):
@@ -67,60 +71,6 @@ def load_batch_sources(csv_path, client):
     return recordings
 
 
-def migrated_upload(receipt, name, client):
-    old_uri = receipt["destination_uri"]
-    root, group, dataset = old_uri.rstrip("/").rsplit("/", 2)
-    if OLD_GROUP.fullmatch(group):
-        root += "/"
-        marker = resolution_receipt_uri(root, name)
-        if not any(item["uri"] == marker for item in client.objects(marker)):
-            raise ValueError(f"Upload still requires 1600x900 migration: {old_uri}")
-        with TemporaryDirectory() as work:
-            local = Path(work) / "receipt.json"
-            client.copy(marker, str(local))
-            migrated = read_metadata(local)
-        if "upload" not in migrated:
-            raise ValueError(f"1600x900 migration has not finished: {old_uri}")
-        old_sizes = {path: value[0] for path, value in migrated["source_objects"].items()}
-        migrated_uri = migrated["source_uri"]
-        upload = migrated["upload"]
-        target = upload["destination_uri"]
-        destination_group = resized_group(group)
-        if (not migrated_uri.startswith(root + group + "/")
-                or not migrated_uri.endswith(f"-{name}/")
-                or (dataset != name and migrated_uri != old_uri)
-                or any(old_sizes.get(path) != size for path, size in receipt["file_sizes"].items())
-                or target != root + destination_group + "/" + migrated_uri.rstrip("/").rsplit("/", 1)[1] + "/"):
-            raise ValueError(f"1600x900 migration receipt does not match the previous upload: {old_uri}")
-        objects = {item["uri"].removeprefix(target): [item["size"], item["etag"]]
-                   for item in client.objects(target) if item["uri"].startswith(target) and not item["uri"].endswith("/")}
-        if (objects != migrated["target_objects"]
-                or {path: value[0] for path, value in objects.items()} != upload["file_sizes"]):
-            raise ValueError(f"1600x900 publication differs from its receipt: {target}")
-        return upload
-    if not old_uri.endswith(f"/{name}/"):
-        return receipt
-    group = old_uri.removesuffix(f"{name}/")
-    candidates = {}
-    for item in client.objects(group):
-        relative = item["uri"].removeprefix(group)
-        dataset, _, path = relative.partition("/")
-        renamed = dataset.startswith("l1_") and dataset.endswith(f"-{name}")
-        if (renamed or dataset == name) and path and not path.endswith("/"):
-            candidates.setdefault(dataset, {})[path] = item["size"]
-    expected = receipt["file_sizes"]
-    if IMUCAM_PATH not in expected:
-        for files in candidates.values():
-            files.pop(IMUCAM_PATH, None)
-    legacy = candidates.pop(name, {})
-    targets = [group + dataset + "/" for dataset, files in candidates.items() if files == expected]
-    if not targets and expected and legacy == expected:
-        return receipt
-    if len(targets) != 1:
-        raise ValueError(f"Expected one verified renamed upload for {old_uri}; check migrate_upload_names.py")
-    return dict(receipt, destination_uri=targets[0])
-
-
 def process_recording(source, name, batch, args, client, report):
     raw = args.raw_root / batch / name
     converted = args.output_root / batch / name
@@ -140,15 +90,13 @@ def process_recording(source, name, batch, args, client, report):
         record = {"identity": identity}
         atomic_json(record_path, record)
     if "upload" in record:
-        receipt = migrated_upload(record["upload"], name, client)
-        if receipt != record["upload"]:
-            group = record["upload"]["destination_uri"].rstrip("/").rsplit("/", 2)[-2]
-            if OLD_GROUP.fullmatch(group) and converted.is_dir():
-                from scripts.zhiyujishi.crop_existing import migrate_local
-
-                migrate_local(converted, args.ffmpeg)
-            record["upload"] = receipt
-            atomic_json(record_path, record)
+        target = record["upload"]["destination_uri"]
+        group, _, dataset = target.removeprefix(args.destination).rstrip("/").partition("/")
+        width, height = RESOLUTION
+        if (not target.startswith(args.destination) or not group.startswith("l1_")
+                or not group.rsplit("_", 2)[0].endswith(f"_{width}x{height}")
+                or not dataset.startswith("l1_") or not dataset.endswith(f"-{name}") or "/" in dataset):
+            raise UploadReceiptError(f"Upload receipt does not match the current layout: {target} ({record_path})")
         print(f"{name}: reusing verified upload", flush=True)
         return record
 
@@ -173,12 +121,9 @@ def process_recording(source, name, batch, args, client, report):
 
         stage = "load"
         info = read_metadata(converted / "meta/info.json")
-        if any(info["features"][key]["shape"] != [RESOLUTION[1], RESOLUTION[0], 3] for key in STEREO_KEYS):
-            from scripts.zhiyujishi.crop_existing import migrate_local
-
-            if migrate_local(converted, args.ffmpeg):
-                record["load_checked"] = True
-                atomic_json(record_path, record)
+        width, height = RESOLUTION
+        if any(info["features"][key]["shape"] != [height, width, 3] for key in STEREO_KEYS):
+            raise ValueError(f"Expected {width}x{height} stereo: {converted}")
         if not record.get("load_checked"):
             run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
                                 "--dataset", str(converted), "--mode", "sampled"],
@@ -252,12 +197,15 @@ def run_batch(batch, recordings, args, client):
                 try:
                     records.append(future.result())
                 except (OSError, RuntimeError, ValueError, KeyError) as error:
-                    failures.append(dict(source=source, error=str(error)))
+                    failure = dict(source=source, error=str(error))
+                    if isinstance(error, UploadReceiptError):
+                        failure["stage"] = "upload_receipt"
+                    failures.append(failure)
                     print(f"Failed {name}: {error}", file=sys.stderr, flush=True)
 
         rows = [(record["identity"]["source"], record["upload"]["destination_uri"]) for record in records]
         final_csv = None
-        if rows:
+        if rows and not any(failure.get("stage") == "upload_receipt" for failure in failures):
             try:
                 final_csv = publish(rows, batch, args.destination, args.report_root / "final_batch_csv", client)
             except (OSError, RuntimeError, ValueError) as error:

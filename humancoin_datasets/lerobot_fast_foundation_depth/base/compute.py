@@ -17,6 +17,8 @@ def episode_inputs(session: Path, episode: Path, camera_names=None) -> dict:
     prefix = f"{episode.parent.name}_{episode.name}_" if len(episodes) > 1 else ""
     manifest_path = session / "calibrations" / f"{prefix}dataset_manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("rectified") is False:
+        raise ValueError("Stereo depth requires rectified images; run stereo rectification first")
     if manifest.get("reference_camera", "left") != "left":
         raise ValueError("Only left-reference stereo depth is supported")
     manifest["reference_camera"] = "left"

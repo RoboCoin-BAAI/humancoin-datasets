@@ -40,22 +40,6 @@
   --dry-run
 ```
 
-暂停批次流水线后，可在仓库根目录运行 `/opt/ego/bin/python -m scripts.zhiyujishi.migrate_upload_names` 预览已上传录制的改名。带 `--apply` 时，先在 KS3 内复制并核对对象大小和 ETag，再更新已有的 `final_batch_csv`，最后移除旧键。续跑会将已迁移录制的上传回执更新到新路径。
-
-已上传的录制可在开发机用 `/opt/ego/bin/python -m scripts.zhiyujishi.backfill_imucam --recording-id 186463` 验证单条标定。加 `--apply` 后，读取每条录制已有的两份标定文件，只上传缺失的 `camera_imu-camchain-imucam.yaml` 并回读校验。省略 `--recording-id` 处理整个发布前缀。
-
-旧版转换结果可以直接裁切，并保留现有标注、时间索引和 3D 数据。以下命令使用居中的同一窗口处理双目，也会同步更新视频元数据、投影矩阵和校正后的相机内参。原本地数据集保存在同目录的隐藏备份中。
-
-```bash
-/opt/ego/bin/python -m scripts.zhiyujishi.crop_existing /path/to/converted/186463 --ffmpeg /opt/ego/bin/ffmpeg
-```
-
-暂停写入该 KS3 前缀的批处理后，用以下命令查看旧版数据的迁移目标。加 `--apply` 会上传并验证新数据，成功项可续跑复用。全量运行加 `--apply --cutover` 会在复核所有新路径后更新批次 CSV，再移除旧对象。新分组示例为 `l1_study_room_pack_task_1600x900_30fps_2views/l1_study_room_pack_box-186463/`。流水线续跑时使用已验证的新路径和上传回执。
-
-```bash
-/opt/ego/bin/python -m scripts.zhiyujishi.migrate_resolution --ffmpeg /opt/ego/bin/ffmpeg
-```
-
 ## 批次流水线
 
 批次流水线默认在 `~/data/zhiyujishi/batches/` 查找清单，`--csv-root` 可指定其他缓存目录。正式运行时，缺失的清单会从 `ks3://baai-eai-pwm/archebase_1000/batch_csv/` 下载，校验后存入缓存目录。可用 `--batch-csv` 指定已有的本地清单，或使用 `--start-batch` 和 `--end-batch` 处理包含首尾的连续批次。下面的 `--dry-run` 只读取本地清单。
@@ -74,7 +58,9 @@ ZHIYUJISHI_PYTHON=/opt/ego/bin/python \
     --ffmpeg /opt/ego/bin/ffmpeg --delete-local
 ```
 
-每条录制依次下载、转换、抽样读回、对校正左目执行 Argus 标注、分类上传。成功条目先写入 `final_batch_csv`，续跑时将新成功的条目补入同一份清单。阶段日志和上传回执在 `~/data/zhiyujishi_pipeline/`，后台脚本打印 PID 和 `~/logs/zhiyujishi/` 中的日志路径。
+每条录制依次下载、转换、做 HumanCOIN 抽样加载检查、对校正左目执行 Argus 标注及结构化、分类上传。成功条目先写入 `final_batch_csv`，续跑时将新成功的条目补入同一份清单。阶段日志和上传回执在 `~/data/zhiyujishi_pipeline/`，后台脚本打印 PID 和 `~/logs/zhiyujishi/` 中的日志路径。
+
+续跑要求双目分辨率为 `1600×900`，并且已有上传回执中的路径符合当前分类规则。旧分辨率的本地转换结果会在加载阶段报错。遇到不符合当前规则的上传回执时，批次会报错并保留原有发布清单及本地数据。
 
 批次按顺序处理。`--workers` 控制单批同时处理的录制数，默认 1。`--jobs` 控制每条录制下载时的 KS3 并发数。`--end-batch` 按实际清单范围填写。
 
