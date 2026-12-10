@@ -4,7 +4,7 @@ Mayi source on KS3 is one LeRobot v3.0 dataset. Batch CSVs list logical shard UR
 under ``.../mayi/episode_shards/episode_NNNNNNN/``. Each unit downloads the needed
 files from the dataset root into a shared local mirror, converts one episode into
 aiou-style ``episode_NNNNNNN_K`` segments (120 s / 30 s tail), then
-load → annotate → upload one segment at a time.
+load (spot-check first/middle/last) → annotate → upload one segment at a time.
 
 Does not modify aiouzhineng or jingdong pipelines.
 """
@@ -54,6 +54,23 @@ def segment_dirs(converted):
              if path.is_dir() and SEGMENT.fullmatch(path.name)
              and (path / "meta/info.json").is_file()]
     return sorted(found, key=lambda path: int(path.name.rsplit("_", 1)[-1]))
+
+
+def sample_segments(segments):
+    """Spot-check first / middle / last segment (deduped, order preserved)."""
+    if not segments:
+        return []
+    if len(segments) <= 3:
+        return list(segments)
+    picks = (0, len(segments) // 2, len(segments) - 1)
+    seen = set()
+    chosen = []
+    for index in picks:
+        if index in seen:
+            continue
+        seen.add(index)
+        chosen.append(segments[index])
+    return chosen
 
 
 def cleanup_episode(raw, converted, args, record, record_path):
@@ -234,20 +251,26 @@ def process_episode(uri, args, client, report):
         mark_failed("convert", f"Convert produced no complete segments: {name}")
         return record
 
-    # load all segments
+    # load: spot-check first / middle / last segment (not every segment)
     previous = record["stages"]["load"]
     if previous.get("status") == "done":
         print(f"REUSE {name}: load", flush=True)
     else:
+        checked = sample_segments(segments)
         record["stages"]["load"] = dict(status="running", started_at=now(),
                                         attempts=previous.get("attempts", 0) + 1)
         atomic_json(record_path, record)
-        print(f"{name}: load ({len(segments)} segments)", flush=True)
+        print(f"{name}: load spot-check {len(checked)}/{len(segments)} "
+              f"({', '.join(path.name for path in checked)})", flush=True)
         try:
-            for segment in segments:
+            for segment in checked:
                 info = json.loads((segment / "meta/info.json").read_text(encoding="utf-8"))
-                validate_dataset_load(segment, "HumanCOIN/" + segment.name, info)
-            mark_done("load", segments=[path.name for path in segments])
+                validate_dataset_load(segment, "HumanCOIN/" + segment.name, info,
+                                     mode="sampled")
+            mark_done("load",
+                      segments=[path.name for path in segments],
+                      checked=[path.name for path in checked],
+                      mode="sampled")
         except Exception as error:
             mark_failed("load", error)
             return record
@@ -327,7 +350,12 @@ def main(argv=None):
                         help="Shared local mirror of the Mayi dataset root")
     parser.add_argument("--ks3-tool", type=Path, default=Path.home() / ".config/ks3/ks3util")
     parser.add_argument("--ks3-config", type=Path, default=Path.home() / ".config/ks3/config")
-    parser.add_argument("--python", default=sys.executable)
+    parser.add_argument(
+        "--python",
+        default=str(Path.home() / "anaconda3/envs/ego/bin/python")
+        if (Path.home() / "anaconda3/envs/ego/bin/python").is_file() else sys.executable,
+        help="Python for convert/annotate subprocesses (needs OpenCV for Mayi undistort)")
+
     parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)

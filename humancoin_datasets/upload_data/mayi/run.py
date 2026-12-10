@@ -140,9 +140,14 @@ def main(argv=None):
         results.append(result)
         atomic_json(report_path, dict(results=results, failed=failed, total=len(items)))
         print(json.dumps(result, ensure_ascii=False), flush=True)
-    from humancoin_datasets.upload_data.mayi.final_batches import publish
-    rows = [(prefix(args.source_prefix) + Path(row["local"]).name + "/", row["destination"])
-            for row in results if row["status"] == "done"]
+    from humancoin_datasets.upload_data.mayi.final_batches import publish, shard_uri
+    rows = []
+    for row in results:
+        if row.get("status") != "done" or not row.get("destination"):
+            continue
+        local_name = Path(row["local"]).name
+        source = shard_uri(prefix(args.source_prefix) + local_name + "/", segment=local_name)
+        rows.append((source, row["destination"]))
     if rows:
         publish(rows, batch, args.destination, report_path.parent / "final_batch_csv", client)
     return int(failed > 0)

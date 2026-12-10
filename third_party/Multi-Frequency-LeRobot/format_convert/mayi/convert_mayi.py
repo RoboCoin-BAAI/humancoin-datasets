@@ -5,6 +5,10 @@ Source is the Mayi LeRobot v3.0 root (``meta/``, ``data/``, ``videos/``).
 (annotation input). ``observation.images.head_right`` maps to
 ``observation.images.head_right_rectified``.
 
+Videos are **copied/segmented as-is** (no local undistortion). Stereo
+rectification is **not** applied: Mayi source has no left↔right extrinsics
+(R/T / baseline). Hand projection overlays are QC-only and are never uploaded.
+
 Field mapping (Jingdong / naming-rules aligned):
 - ``camera_position`` + ``camera_rotation`` → ``observation.head_left_camera_pose`` (7D)
 - ``hand_left_cam`` / ``hand_right_cam`` → ``observation.raw_hand_*_points``
@@ -306,13 +310,7 @@ def write_segment(work: Path, *, source: Path, episode_index: int, segment_index
             **{key: dict(dtype="float64" if key == "timestamp" else "int64", shape=[1])
                for key in ("timestamp", "frame_index", "episode_index", "index", "task_index")},
             **features,
-        },
-        mayi=dict(source_episode_index=int(episode_index), source_tasks=tasks,
-                  annotate_camera="observation.images.main",
-                  segment_s=SEGMENT_S, tail_s=TAIL_S,
-                  segment_index=int(segment_index), segment_count=int(segment_count),
-                  source_frame_start=int(start), source_frame_end=int(end),
-                  source_time_start_s=float(stamps[0]), source_time_end_s=float(stamps[-1]))))
+        }))
     (work / "meta" / "episodes.jsonl").write_text(
         json.dumps(dict(episode_index=0, tasks=[task_text], length=int(count)),
                    ensure_ascii=False) + "\n", encoding="utf-8")
@@ -358,11 +356,13 @@ def write_segment(work: Path, *, source: Path, episode_index: int, segment_index
         source_frame_end=int(end),
         source_time_start_s=float(stamps[0]),
         source_time_end_s=float(stamps[-1]),
-        note="Provider video treated as already rectified; stereo baseline_m not supplied by source",
+        note=("Videos copied/segmented without local undistortion or stereo rectification. "
+              "Source lacks left↔right extrinsics (R/T). head_*_rectified is HumanCOIN naming; "
+              "hand overlays are QC-only."),
     )
     write_json(work / "calibrations" / "dataset_manifest.json", manifest)
     write_json(work / "calibrations" / "source_geometry.json", dict(
-        source_video="mayi provider stereo; published as head_*_rectified without local remap",
+        source_video="mayi provider stereo; segmented with ffmpeg copy, no local remap",
         left_source_key="observation.images.main",
         right_source_key="observation.images.head_right",
         pose_feature=POSE_FEATURE,
@@ -371,6 +371,14 @@ def write_segment(work: Path, *, source: Path, episode_index: int, segment_index
         intrinsics_source="meta/camera_models.json when present else parquet camera_intrinsics",
         baseline_m=None,
         baseline_status="missing; not present in Mayi source metadata",
+        undistortion_status="not_applied_by_local_pipeline",
+        stereo_rectification_status="not_applied_missing_left_right_extrinsics",
+        rectification_status=(
+            "not_applied; stereo rectify needs right-from-left R/T which source does not provide"),
+        stereo_extrinsics_status=(
+            "missing_in_source: need one relative extrinsic, conventionally "
+            "right_from_left rotation R (3x3) and translation T in meters"),
+        hand_projection_upload="not_uploaded; QC overlay only",
     ))
     return dict(frames=int(count), start_s=float(stamps[0]), end_s=float(stamps[-1]),
                 source_frame_start=int(start), source_frame_end=int(end))

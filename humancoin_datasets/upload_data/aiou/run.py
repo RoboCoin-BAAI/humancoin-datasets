@@ -123,7 +123,8 @@ def main(argv=None):
         try:
             validate_dataset_load(local, "HumanCOIN/" + local.name, item["info"])
             result.update(client.upload_directory(local, item["destination"], recursive_copy=True,
-                                                  exclude=("annotation/argus", "vio")))
+                                                  exclude=("annotation/argus", "vio", "vio_zupt",
+                                                           "vio_raw", "vio_raw_zupt")))
             result["status"] = "done"
         except Exception as error:
             failed += 1

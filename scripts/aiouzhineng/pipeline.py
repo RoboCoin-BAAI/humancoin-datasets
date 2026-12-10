@@ -49,6 +49,15 @@ EPISODE = re.compile(
 )
 VIDEO = Path("videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4")
 ANNOTATION = Path("annotation/episode_000000_structured.json")
+# Same debug prefixes as zhangyudongli: pose parquet stays under data/.
+VIO_UPLOAD_EXCLUDES = ("annotation/argus", "vio", "vio_zupt", "vio_raw", "vio_raw_zupt")
+
+
+def upload_excludes(segment):
+    """Argus/VIO workdirs, plus leftover OpenVINS staging dirs named .vio-publish-*."""
+    extra = tuple(path.name for path in Path(segment).iterdir()
+                  if path.is_dir() and path.name.startswith(".vio-publish-"))
+    return VIO_UPLOAD_EXCLUDES + extra
 
 
 def segment_dirs(batch_output, name):
@@ -284,10 +293,9 @@ def process_episode(uri, args, client, report):
                     raise ValueError(message)
                 results.append(client.upload_directory(
                     segment, ready[0]["destination"], recursive_copy=True,
-                    # Keep pose parquet under data/; do not publish Basalt work products.
-                    # Keep calibrations/ (rectify_params, camchains, source_geometry, …).
-                    # Exclude only Argus workdirs and Basalt/OpenVINS debug under vio/.
-                    exclude=("annotation/argus", "vio")))
+                    # Keep pose parquet under data/ and calibrations/.
+                    # Drop Argus workdirs and VIO debug (Basalt, VO, OpenVINS/ZUPT).
+                    exclude=upload_excludes(segment)))
                 uploaded.add(segment.name)
                 done_names = [path.name for path in converted if path.name in uploaded]
                 record["stages"]["upload"].update(segments_done=done_names, result=results)
