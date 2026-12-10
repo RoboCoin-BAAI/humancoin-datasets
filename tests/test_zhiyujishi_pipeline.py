@@ -163,6 +163,7 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
         else:
             assert command[command.index("--data") + 1].endswith(f"/{pipeline.STEREO_KEYS[0]}/episode_000000.mp4")
             assert command[command.index("--output") + 1] == str(dataset / pipeline.FINAL_ANNOTATION)
+            assert command.count("--retry-once") == 1
             if name == ids[1] and fail_annotation:
                 raise RuntimeError("mock Argus failure")
             (dataset / pipeline.FINAL_ANNOTATION).write_text(json.dumps(dict(

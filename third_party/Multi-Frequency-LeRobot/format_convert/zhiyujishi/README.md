@@ -78,4 +78,4 @@ ZHIYUJISHI_PYTHON=/opt/ego/bin/python \
 
 批次按顺序处理。`--workers` 控制单批同时处理的录制数，默认 1。`--jobs` 控制每条录制下载时的 KS3 并发数。`--end-batch` 按实际清单范围填写。
 
-默认保留本地数据。指定 `--delete-local` 后，成功条目仅在最终 CSV 回读及远端文件大小验证通过后清理。先前 Argus 请求缺少最终结果时，查看对应日志后可用 `--retry-annotation` 显式重试。Argus 使用 `--cap 0`，即脚本费用上限关闭，提供方仍按调用计费。
+默认保留本地数据。指定 `--delete-local` 后，成功条目仅在最终 CSV 回读及远端文件大小验证通过后清理。批次流水线调用 Argus 时传入 `--retry-once`，单次标注失败且返回码为 1 时会自动重试一次。续跑时，先前 Argus 请求缺少最终结果的录制仍需加 `--retry-annotation` 才会重新发起标注。Argus 使用 `--cap 0` 关闭脚本费用上限，提供方按调用计费。

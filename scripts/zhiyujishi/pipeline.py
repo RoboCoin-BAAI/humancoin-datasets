@@ -206,7 +206,7 @@ def process_recording(source, name, batch, args, client, report):
                 log_suffix = "verify"
             video = converted / f"videos/chunk-000/{STEREO_KEYS[0]}/episode_000000.mp4"
             run_logged_command([sys.executable, str(ARGUS), "--data", str(video), "--output", str(annotation),
-                                "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", "0"],
+                                "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", "0", "--retry-once"],
                                report / f"{name}_annotate_{log_suffix}.log", cwd=REPO)
             record["annotation_sha256"] = sha256(annotation.read_bytes()).hexdigest()
             atomic_json(record_path, record)
