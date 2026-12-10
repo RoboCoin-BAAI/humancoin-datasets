@@ -24,6 +24,7 @@ from humancoin_datasets.download_data.jianzhi.inventory import write_batches
 
 
 SOURCE = "ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/qiyuxiyin/"
+DESTINATION = SOURCE + "qiyuxiyin_humancoin/"
 REVIEW_NAME = "delivery-after-review.json"
 UNIT_NAME = re.compile(r"recording_primary_box-[A-Za-z0-9_-]+__master-\d+\Z")
 PILOT_NAME = re.compile(r"recording_primary_box-[A-Za-z0-9_-]+\.tar\Z")

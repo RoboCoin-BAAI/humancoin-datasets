@@ -5,7 +5,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "third_party/Multi-Frequency-LeRobot"))
 
-from format_convert.gigaai.convert_gigaai import imu_sample, imu_table, imu_to_cam_left
+from format_convert.gigaai.convert_gigaai import imu_sample, imu_table, imu_to_cam_left, quat_xyzw, vec3
 
 
 def test_imu_table_keeps_the_measured_rate():
@@ -55,6 +55,22 @@ def test_imu_to_cam_left_stores_supplier_extrinsic():
     assert stored["z"] == pytest.approx(-0.01)
     assert stored["matrix"][0][3] == pytest.approx(0.03)
     assert stored["rate_hz"] == 200.0
+
+
+def test_identity_rotation_with_omitted_zero_axes():
+    assert quat_xyzw({"w": 1.0}) == [0.0, 0.0, 0.0, 1.0]
+    assert vec3({"x": 0.5}) == [0.5, 0.0, 0.0]
+
+
+def test_imu_to_cam_left_accepts_omitted_zero_axes():
+    stored = imu_to_cam_left({
+        "t_cam0_imu": {
+            "parent_frame": "cam0",
+            "child_frame": "imu0",
+            "pose": {"position_m": {"x": 0.03}, "orientation": {"w": 1.0}},
+        },
+    })
+    assert [stored[name] for name in ("x", "y", "z", "qx", "qy", "qz", "qw")] == [0.03, 0, 0, 0, 0, 0, 1]
 
 
 def test_imu_to_cam_left_rejects_unexpected_frames():

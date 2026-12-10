@@ -3,9 +3,13 @@
 A clip is one ``{recording}_{window}.mcap``. It carries two Kannala-Brandt
 fisheye views, 21-joint hands in a trajectory world, and a head pose.
 Kannala-Brandt is the equidistant model used by the L1 stereo rectifier.
-Both views are undistorted and stereo-rectified with ``balance=0``, then
-cropped by the L1 valid-border rule and center-cropped to the fixed
-``OUTPUT_SIZE`` so every clip publishes the same resolution. They are published
+Both views are undistorted and stereo-rectified with the OpenCV fisheye
+rotations, rendered directly at the fixed ``OUTPUT_SIZE`` with the principal
+point at the image center and the smallest focal length that keeps every
+pixel inside both source images, so every clip publishes the same resolution.
+A clip fails if that horizontal FOV is outside ``HORIZONTAL_FOV_DEG`` or if
+more than ``DARK_FRACTION_MAX`` of a view stays black in every sampled frame
+(lens vignette). They are published
 as ``observation.images.head_left_rectified`` and
 ``observation.images.head_right_rectified``. Hand points are transformed into
 that frame's rectified left camera. An invalid hand keeps a zero placeholder
@@ -29,6 +33,7 @@ import argparse
 import base64
 import importlib.util
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -47,7 +52,6 @@ sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(DATASET_REPO))
 from format_convert.field_naming import HAND_LANDMARK_NAMES, MOTION_FEATURES, image_feature
 from format_convert.jianzhi.convert_jianzhi_mcap import DynamicProtobufDecoder, iter_h264_frames
-from humancoin_datasets.lerobot_stereo_rectification.L1.compute import crop_output_maps
 from humancoin_datasets.stereo_rectification.equidistant import EquidistantCameraModel
 spec = importlib.util.spec_from_file_location("mf_layout", REPO / "src/mf_lerobot/utils.py")
 layout = importlib.util.module_from_spec(spec)
@@ -55,8 +59,13 @@ spec.loader.exec_module(layout)
 
 FPS = 30.0
 PERIOD_NS = 1_000_000_000 / FPS
-# Valid-ROI crop height varies by recording; pin one published size for all clips.
 OUTPUT_SIZE = (1920, 1166)
+# Known GigaAI rigs fit at 132.7-136.2 degrees horizontally.
+HORIZONTAL_FOV_DEG = (100.0, 150.0)
+# A pixel black in every sampled frame is lens vignette, not scene; known rigs stay near 0.02%.
+DARK_LEVEL = 8
+DARK_FRACTION_MAX = 0.01
+DARK_SAMPLE_EVERY = 30
 CAMERAS = {"left": image_feature("head_left_rectified"), "right": image_feature("head_right_rectified")}
 CAMERA_TOPICS = {"left": "/cam0/video", "right": "/cam1/video"}
 INFO_TOPICS = {"left": "/cam0/camera_info", "right": "/cam1/camera_info"}
@@ -196,12 +205,13 @@ def stats_of(array, count):
                 mean=values.mean(0).tolist(), std=values.std(0).tolist(), count=[count])
 
 
+# Protobuf omits zero-valued fields, so an identity rotation decodes as {"w": 1.0}.
 def vec3(value):
-    return [float(value["x"]), float(value["y"]), float(value["z"])]
+    return [float(value.get(axis, 0.0)) for axis in "xyz"]
 
 
 def quat_xyzw(value):
-    return [float(value["x"]), float(value["y"]), float(value["z"]), float(value["w"])]
+    return [float(value.get(axis, 0.0)) for axis in "xyzw"]
 
 
 def imu_sample(decoded, log_time):
@@ -232,14 +242,12 @@ def imu_to_cam_left(decoded):
     if parent != "cam0" or child != "imu0":
         raise ValueError(f"Unexpected IMU extrinsic frames: {parent} -> {child}")
     pose = transform.get("pose") or {}
-    position = pose.get("position_m") or {}
-    orientation = pose.get("orientation") or {}
-    if not all(axis in position for axis in "xyz") or not all(axis in orientation for axis in "xyzw"):
-        raise ValueError("IMU extrinsic pose is incomplete")
     values = np.asarray(
-        [float(position[axis]) for axis in "xyz"] + quat_xyzw(orientation), dtype=np.float64)
+        vec3(pose.get("position_m") or {}) + quat_xyzw(pose.get("orientation") or {}), dtype=np.float64)
     if not np.isfinite(values).all():
         raise ValueError("IMU extrinsic pose is not finite")
+    if abs(np.linalg.norm(values[3:]) - 1.0) > 1e-3:
+        raise ValueError("IMU extrinsic orientation is not a unit quaternion")
     matrix = pose_to_matrix(values)
     return dict(
         quaternion_order="xyzw", coordinate_frame="cam_left", child_frame="imu",
@@ -435,31 +443,56 @@ def source_calibration(decoded):
     return matrix, distortion, (width, height)
 
 
-def center_crop_to_size(maps, params, size, roi, target=OUTPUT_SIZE):
-    """Crop the valid stereo region to one fixed even width/height for every clip."""
-    from humancoin_datasets.stereo_rectification.rectify_video import crop_remap_maps
+def centered_projection(params, focal, target=OUTPUT_SIZE):
+    """Rectified P1/P2/Q with the principal point at the image center and one focal length."""
+    width, height = int(target[0]), int(target[1])
+    cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+    baseline = params["P2"][0, 3] / params["P2"][0, 0]
+    params = {key: np.asarray(value, dtype=np.float64).copy() for key, value in params.items()}
+    for key, tx in (("P1", 0.0), ("P2", focal * baseline)):
+        params[key] = np.array([[focal, 0.0, cx, tx], [0.0, focal, cy, 0.0], [0.0, 0.0, 1.0, 0.0]])
+    params["Q"] = np.array([[1.0, 0.0, 0.0, -cx], [0.0, 1.0, 0.0, -cy],
+                            [0.0, 0.0, 0.0, focal], [0.0, 0.0, -1.0 / baseline, 0.0]])
+    return params
 
-    target_width, target_height = int(target[0]), int(target[1])
-    if target_width % 2 or target_height % 2 or target_width <= 0 or target_height <= 0:
-        raise ValueError(f"Output size must be positive even numbers: {target}")
+
+def maps_inside_source(maps, size, margin=2):
     width, height = size
-    if width < target_width or height < target_height:
-        raise ValueError(
-            f"Valid rectified region {width}x{height} is smaller than fixed output "
-            f"{target_width}x{target_height}")
-    x0 = (width - target_width) // 2
-    y0 = (height - target_height) // 2
-    local = (x0, y0, x0 + target_width, y0 + target_height)
-    maps = [crop_remap_maps(*pair, local) for pair in maps]
-    params = {key: value.copy() for key, value in params.items()}
-    for key in ("P1", "P2"):
-        params[key][0, 2] -= x0
-        params[key][1, 2] -= y0
-    params["Q"][0, 3] += x0
-    params["Q"][1, 3] += y0
-    rx0, ry0, _, _ = roi
-    roi = (rx0 + x0, ry0 + y0, rx0 + x0 + target_width, ry0 + y0 + target_height)
-    return maps, params, (target_width, target_height), roi
+    return all(bool(((map_x >= margin) & (map_x < width - margin)
+                     & (map_y >= margin) & (map_y < height - margin)).all()) for map_x, map_y in maps)
+
+
+def fit_centered_rectification(models, params, size, target=OUTPUT_SIZE, iterations=40):
+    """Smallest focal length whose full ``target`` frame samples only source pixels in both views.
+
+    OpenCV's fisheye ``balance=0`` estimate is unstable for these near-180-degree
+    lenses: edge rays fold behind the camera and the principal point can land far
+    outside the image, so only its rotations R1/R2 are kept.
+    """
+    width, height = int(target[0]), int(target[1])
+    if width % 2 or height % 2 or width <= 0 or height <= 0:
+        raise ValueError(f"Output size must be positive even numbers: {target}")
+
+    def build(focal):
+        fitted = centered_projection(params, focal, target)
+        maps = [model.generate_stereo_remap(fitted[f"R{index}"], fitted[f"P{index}"], width, height)
+                for index, model in enumerate(models, 1)]
+        return fitted, maps
+
+    low, high = 1.0, float(max(model.K[0, 0] for model in models))
+    while not maps_inside_source(build(high)[1], size):
+        low, high = high, high * 2.0
+        if high > 1e5:
+            raise ValueError(f"No focal length fits {width}x{height} inside the source views")
+    for _ in range(iterations):
+        middle = (low + high) / 2.0
+        if maps_inside_source(build(middle)[1], size):
+            high = middle
+        else:
+            low = middle
+        if high - low < 0.01:
+            break
+    return build(high)
 
 
 def rectify_geometry(cameras, extrinsics):
@@ -484,11 +517,28 @@ def rectify_geometry(cameras, extrinsics):
         models[0], models[1], size, rotation, translation, balance=0.0)
     if params["P1"][0, 0] <= 0 or params["P2"][0, 3] >= 0 or abs(params["P2"][1, 3]) > 1e-6:
         raise ValueError("Rectification is not positive-disparity horizontal stereo")
-    maps = [model.generate_stereo_remap(params[f"R{index}"], params[f"P{index}"], *size)
-            for index, model in enumerate(models, 1)]
-    maps, params, size, roi = crop_output_maps(maps, params, size)
-    maps, params, size, roi = center_crop_to_size(maps, params, size, roi, OUTPUT_SIZE)
-    return maps, params, size, roi, sources
+    params, maps = fit_centered_rectification(models, params, size, OUTPUT_SIZE)
+    check_horizontal_fov(params["P1"][0, 0], OUTPUT_SIZE[0])
+    return maps, params, OUTPUT_SIZE, (0, 0, *OUTPUT_SIZE), sources
+
+
+def check_horizontal_fov(focal, width, limits=HORIZONTAL_FOV_DEG):
+    fov = math.degrees(2.0 * math.atan(width / 2.0 / focal))
+    if not limits[0] <= fov <= limits[1]:
+        raise ValueError(
+            f"Rectified horizontal FOV {fov:.1f} deg (focal {focal:.1f}) is outside "
+            f"{limits[0]:g}-{limits[1]:g} deg; check the camera calibration")
+    return fov
+
+
+def check_vignette(peak, name, level=DARK_LEVEL, limit=DARK_FRACTION_MAX):
+    """Reject output whose pixels stay black in every sampled frame."""
+    fraction = float(np.mean(peak <= level))
+    if fraction > limit:
+        raise ValueError(
+            f"{name}: {fraction:.2%} of pixels are black in every sampled frame "
+            f"(limit {limit:.0%}); the output reaches outside the lens image circle")
+    return fraction
 
 
 def rectified_camera(params, side, source, size):
@@ -586,11 +636,14 @@ def write_rectified_video(packets, maps, target, count, ffmpeg):
     with log.open("wb") as errors:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=errors)
         try:
-            frames = 0
+            frames, peak = 0, None
             for frame in iter_h264_frames(packets):
                 image = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
-                process.stdin.write(cv2.remap(
-                    image, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT).tobytes())
+                rectified = cv2.remap(image, maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+                process.stdin.write(rectified.tobytes())
+                if frames % DARK_SAMPLE_EVERY == 0:
+                    gray = cv2.cvtColor(rectified, cv2.COLOR_BGR2GRAY)[::4, ::4]
+                    peak = gray if peak is None else np.maximum(peak, gray)
                 frames += 1
                 if frames == 1 or frames % 300 == 0:
                     print(f"[{target.parent.name}] {frames}", flush=True)
@@ -604,6 +657,7 @@ def write_rectified_video(packets, maps, target, count, ffmpeg):
             process.wait()
             raise
     log.unlink(missing_ok=True)
+    return peak
 
 
 def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
@@ -630,7 +684,9 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
         features, stats = {}, {}
         for side, key in CAMERAS.items():
             target = stage / layout.DEFAULT_VIDEO_PATH.format(episode_chunk=0, episode_index=0, video_key=key)
-            write_rectified_video(recording["packets"][side], maps[{"left": 0, "right": 1}[side]], target, count, ffmpeg)
+            peak = write_rectified_video(
+                recording["packets"][side], maps[{"left": 0, "right": 1}[side]], target, count, ffmpeg)
+            check_vignette(peak, f"{side} rectified video")
             probed = video_description(target, ffprobe)
             if (probed["frames"] != count or probed["width"] != size[0] or probed["height"] != size[1]
                     or abs(probed["fps"] - FPS) > 1e-3):

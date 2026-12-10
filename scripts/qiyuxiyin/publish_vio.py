@@ -87,14 +87,18 @@ def publish(episode, vio_dir, include_failed=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--episode", action="append", type=Path, required=True, help="Converted episode directory")
+    parser.add_argument("--episode", action="append", type=Path, required=True,
+                        help="Converted episode, or a batch directory of episodes; repeatable")
     parser.add_argument("--vio-root", type=Path, default=Path.home() / "data/qiyuxiyin_vio")
     parser.add_argument("--include-failed", action="store_true",
                         help="Also publish trajectories that fail the plausibility checks")
     args = parser.parse_args()
+    from vio import expand_episodes
     failed = 0
-    for episode in args.episode:
-        episode = episode.expanduser()
+    for episode in expand_episodes(args.episode):
+        if not (args.vio_root.expanduser() / episode.name / "summary.json").is_file():
+            print(json.dumps(dict(episode=episode.name, status="no_vio_run"), ensure_ascii=False), flush=True)
+            continue
         try:
             result = publish(episode, args.vio_root.expanduser() / episode.name, args.include_failed)
         except (OSError, ValueError, KeyError) as error:

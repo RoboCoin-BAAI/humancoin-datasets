@@ -38,6 +38,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import cv2
 import numpy as np
@@ -51,6 +53,7 @@ import cam_imu
 from humancoin_datasets.vio.calibration import _estimator_config, _write_opencv_yaml
 from humancoin_datasets.vio.session import prepare_session
 
+PLOT_LOCK = threading.Lock()
 CAMERAS = {"left": "observation.images.head_left_rectified", "right": "observation.images.head_right_rectified"}
 DATA = Path("data/chunk-000/episode_000000")
 # ICM42688 has no Allan calibration here; EuRoC-level noise is a deliberately loose prior.
@@ -204,7 +207,8 @@ def summarize(run, episode_dir, shift):
                        extent_m=(positions.max(0) - positions.min(0)).tolist(),
                        median_speed_m_s=float(np.median(speeds)), p99_speed_m_s=float(np.quantile(speeds, 0.99)),
                        max_speed_m_s=float(speeds.max()))
-        plot_trajectory(episode_dir / "trajectory.png", times, positions, data["T_world_camera"][valid])
+        with PLOT_LOCK:
+            plot_trajectory(episode_dir / "trajectory.png", times, positions, data["T_world_camera"][valid])
     return summary
 
 
@@ -245,8 +249,10 @@ def process(episode, args, calibration):
     episode = episode.expanduser().resolve()
     work = args.output_root.expanduser().resolve() / episode.name
     if work.exists():
-        if not args.overwrite:
-            raise FileExistsError(f"Output exists: {work}; pass --overwrite")
+        if not args.overwrite and (work / "summary.json").is_file():
+            print(f"REUSE {episode.name}", flush=True)
+            return dict(read_json(work / "summary.json"), reused=True)
+        # No summary.json: an interrupted run, redo it.
         shutil.rmtree(work)
     work.mkdir(parents=True)
     cameras = read_json(episode / "calibrations/cameras.json")["cameras"]
@@ -309,7 +315,11 @@ def process(episode, args, calibration):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--episode", action="append", type=Path, required=True)
+    parser.add_argument("--episode", action="append", type=Path, required=True,
+                        help="Converted episode, or a batch directory of episodes; repeatable")
+    parser.add_argument("--workers", type=int, default=1, help="Episodes processed in parallel")
+    parser.add_argument("--publish", action="store_true",
+                        help="Write passing trajectories into the episode as observation.relative_head_pose")
     parser.add_argument("--output-root", type=Path, default=Path.home() / "data/qiyuxiyin_vio")
     parser.add_argument("--cam-imu-report", type=Path,
                         help="check_cam_imu.py report providing R_cam_imu and timeshift_cam_imu; "
@@ -332,8 +342,12 @@ def main():
     parser.add_argument("--duration-s", type=float)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--keep-videos", action="store_true")
-    parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--overwrite", action="store_true", help="Rerun episodes that already have summary.json")
     args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be >= 1")
+    if args.publish and (args.prepare_only or args.mono):
+        parser.error("--publish needs a full stereo run")
 
     args.openvins_root = args.openvins_root.expanduser().resolve()
     args.binary = (args.binary or args.openvins_root / "ov_msckf/build-release/openvins_offline_native").expanduser()
@@ -346,16 +360,58 @@ def main():
         if not math.isfinite(report["timeshift_cam_imu_s"]):
             parser.error("Camera-IMU report has no finite time shift")
 
-    results = []
-    for episode in args.episode:
+    try:
+        episodes = expand_episodes(args.episode)
+    except ValueError as error:
+        parser.error(str(error))
+    print(f"{len(episodes)} episodes, workers={args.workers}", flush=True)
+
+    def run(episode):
         try:
-            calibration = report or cam_imu.calibration(cam_imu.device_of(episode.name))
-            results.append(process(episode, args, calibration))
+            result = process(episode, args, report or cam_imu.calibration(cam_imu.device_of(episode.name)))
+            if args.publish and result.get("status") == "complete":
+                from publish_vio import publish
+                result["publish"] = publish(episode, args.output_root.expanduser().resolve() / episode.name)["status"]
+            return result
         except Exception as error:
             print(f"FAILED {episode.name}: {error}", flush=True)
-            results.append(dict(episode=episode.name, status="failed", error=str(error)))
-        print(json.dumps(results[-1], indent=2), flush=True)
+            return dict(episode=episode.name, status="failed", error=str(error))
+
+    results = []
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for future in as_completed([pool.submit(run, episode) for episode in episodes]):
+            result = future.result()
+            results.append(result)
+            brief = {key: result.get(key) for key in
+                     ("episode", "status", "valid_ratio", "max_speed_m_s", "reused", "publish", "error")
+                     if result.get(key) is not None}
+            print(f"[{len(results)}/{len(episodes)}] " + json.dumps(brief, ensure_ascii=False), flush=True)
+    counts = {}
+    for result in results:
+        key = result.get("status") if result.get("status") in ("complete", "prepared", "failed") else "not_initialized"
+        counts[key] = counts.get(key, 0) + 1
+    for result in results:
+        if "publish" in result:
+            counts["publish_" + result["publish"]] = counts.get("publish_" + result["publish"], 0) + 1
+    print(json.dumps(dict(episodes=len(episodes), **counts)), flush=True)
     return int(any(item.get("status") not in ("complete", "prepared") for item in results))
+
+
+def expand_episodes(paths):
+    """Episode directories, expanding any batch directory to its converted episodes."""
+    episodes = []
+    for path in paths:
+        path = path.expanduser().resolve()
+        if (path / "meta/info.json").is_file():
+            episodes.append(path)
+            continue
+        found = sorted(child for child in path.iterdir()
+                       if (child / "meta/info.json").is_file() and (child / "calibrations/cameras.json").is_file()) \
+            if path.is_dir() else []
+        if not found:
+            raise ValueError(f"No converted episodes in {path}")
+        episodes.extend(found)
+    return list(dict.fromkeys(episodes))
 
 
 if __name__ == "__main__":

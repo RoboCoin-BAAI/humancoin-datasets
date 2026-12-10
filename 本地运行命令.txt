@@ -151,11 +151,71 @@ python third_party/Multi-Frequency-LeRobot/format_convert/qiyuxiyin/convert_qiyu
   --source "$HOME/data/qiyuxiyin/batch_0000001" \
   --output-dir "$HOME/data/qiyuxiyin_humancoin/batch_0000001"
 
-#标注
+# 标注。需要已 export DASHSCOPE_API_KEY 与 DASHSCOPE_BASE_URL；--data/--output 必须是同一条 episode
+EP=recording_primary_box-20260916-d6e1_20261007_211321_02__master-000__episode_000000
 python third_party/argus/review/base/run.py \
-  --data "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-89e7_20261029_085433_01__master-000__episode_000000/videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4" \
-  --output "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-89e7_20261029_085433_01__master-000__episode_000000/annotation/episode_000000_structured.json" \
+  --data "$HOME/data/qiyuxiyin_humancoin/batch_0000001/$EP/videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4" \
+  --output "$HOME/data/qiyuxiyin_humancoin/batch_0000001/$EP/annotation/episode_000000_structured.json" \
   --model qwen3.7-plus \
   --sample-fps 1 \
   --cap 0 \
-  --retry-once 
+  --retry-once
+
+# 上传。每个转化后的 episode 目录单独发布；final_batch_csv 允许同一原始 unit 对应多行最终路径
+python -m humancoin_datasets.upload_data.qiyuxiyin.run \
+  --batch-dir "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/qiyuxiyin/qiyuxiyin_humancoin/ \
+  --dry-run
+
+python -m humancoin_datasets.upload_data.qiyuxiyin.run \
+  --batch-dir "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/qiyuxiyin/qiyuxiyin_humancoin/ \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+# 单批 pipeline（unit 级：download→convert→load→annotate→upload）。需要 DASHSCOPE_*；--workers 控制并发 unit 数
+python -u scripts/qiyuxiyin/pipeline.py \
+  --batch-id 1 \
+  --workers 2 \
+  --sample-fps 1 \
+  --keep-local \
+  --retry-once \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+# 后台按批并发。服务器脚本写死 /opt/ego/bin/python；本机可用当前 ego 环境
+mkdir -p "$HOME/logs/qiyuxiyin"
+nohup python -u scripts/qiyuxiyin/run_batches.py \
+  --start-batch 1 --end-batch 6 --workers 4 --sample-fps 1 --delete-local --retry-once \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm" \
+  > "$HOME/logs/qiyuxiyin/pipeline.log" 2>&1 & 
+# cam-IMU 校验（合并多个运动量大的 episode 拟合 R_cam_imu 与时间差；结果供 vio.py 默认读取）
+python scripts/qiyuxiyin/check_cam_imu.py \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/<EPISODE_A>" \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/<EPISODE_B>" \
+  --output-dir "$HOME/data/qiyuxiyin_cam_imu_check/pooled10"
+
+# 头部 VIO（OpenVINS，head_left 为 cam0 主相机；输出 ~/data/qiyuxiyin_vio/<episode>/）
+python scripts/qiyuxiyin/vio.py \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-d6e1_20261008_155845_01__master-000__episode_000001" \
+  --overwrite
+
+# 批量：--episode 给 batch 目录即可；已有 summary.json 的自动跳过（--overwrite 重跑）；--publish 跑完即写入 relative_head_pose（质量不合格跳过）
+mkdir -p "$HOME/logs/qiyuxiyin"
+nohup python -u scripts/qiyuxiyin/vio.py \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
+  --workers 4 --publish \
+  > "$HOME/logs/qiyuxiyin/vio_batch_0000001.log" 2>&1 &
+
+# VIO 预览 rrd（左：head_left 视频；右：头部轨迹 + 当前相机视锥）。需先跑 vio.py；输出 ~/data/qiyuxiyin_vio/<episode>/vio_preview.rrd
+python scripts/qiyuxiyin/preview_vio_rrd.py \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-d6e1_20261008_155845_01__master-000__episode_000001"
+rerun "$HOME/data/qiyuxiyin_vio/recording_primary_box-20260916-d6e1_20261008_155845_01__master-000__episode_000001/vio_preview.rrd"
+
+# 修正 calibrations/cameras.json 的 imu 块（按设备写入拟合的 R_cam_imu/时间差，供应商原值保留在 imu.supplier）。pipeline convert 后会自动执行；可重复运行
+python scripts/qiyuxiyin/cam_imu.py --root "$HOME/data/qiyuxiyin_humancoin/batch_0000001"
+
+# 把 vio.py 的轨迹发布为 observation.relative_head_pose(+_status)；质量不合格默认跳过（--include-failed 强制写入并标记 failed）
+python scripts/qiyuxiyin/publish_vio.py \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-d6e1_20261008_155845_01__master-000__episode_000001"

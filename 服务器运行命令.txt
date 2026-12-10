@@ -158,3 +158,39 @@ bash scripts/gigaai/run_background.sh \
   --output-dir "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg
+
+# 标注。需要已 export DASHSCOPE_API_KEY 与 DASHSCOPE_BASE_URL；--data/--output 必须是同一条 episode
+EP=recording_primary_box-20260916-d6e1_20261007_211321_02__master-000__episode_000000
+/opt/ego/bin/python third_party/argus/review/base/run.py \
+  --data "$HOME/data/qiyuxiyin_humancoin/batch_0000001/$EP/videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4" \
+  --output "$HOME/data/qiyuxiyin_humancoin/batch_0000001/$EP/annotation/episode_000000_structured.json" \
+  --model qwen3.7-plus \
+  --sample-fps 1 \
+  --cap 0 \
+  --retry-once
+
+# 上传。每个转化后的 episode 目录单独发布；final_batch_csv 允许同一原始 unit 对应多行最终路径
+/opt/ego/bin/python -m humancoin_datasets.upload_data.qiyuxiyin.run \
+  --batch-dir "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/qiyuxiyin/qiyuxiyin_humancoin/ \
+  --dry-run
+
+/opt/ego/bin/python -m humancoin_datasets.upload_data.qiyuxiyin.run \
+  --batch-dir "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/qiyuxiyin/qiyuxiyin_humancoin/
+
+# 单批 pipeline（unit 级：download→convert→load→annotate→upload）。需要 DASHSCOPE_*
+/opt/ego/bin/python -u scripts/qiyuxiyin/pipeline.py \
+  --batch-id 1 \
+  --workers 2 \
+  --sample-fps 1 \
+  --keep-local \
+  --retry-once \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg
+
+# 后台按批并发
+bash scripts/qiyuxiyin/run_background.sh \
+  --start-batch 1 --end-batch 6 --workers 4 --sample-fps 1 --delete-local --retry-once \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg

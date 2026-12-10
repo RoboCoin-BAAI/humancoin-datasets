@@ -7,7 +7,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "third_party/Multi-Frequency-LeRobot"))
 
 from format_convert.gigaai.convert_gigaai import (
-    OUTPUT_SIZE, calibration_documents, center_crop_to_size, rig_pose_tables)
+    OUTPUT_SIZE, calibration_documents, check_horizontal_fov, check_vignette, fit_centered_rectification,
+    maps_inside_source, rig_pose_tables)
+from humancoin_datasets.stereo_rectification.equidistant import EquidistantCameraModel
 
 
 
@@ -67,19 +69,53 @@ def test_rig_poses_reject_a_changing_head_extrinsic():
         rig_pose_tables(frames, 2)
 
 
-def test_center_crop_pins_a_fixed_output_size():
-    height, width = 1198, 1920
-    maps = [(np.zeros((height, width), np.float32), np.zeros((height, width), np.float32))] * 2
-    params = {
-        "P1": np.array([[400.0, 0, 960.0, 0], [0, 400.0, 599.0, 0], [0, 0, 1, 0]]),
-        "P2": np.array([[400.0, 0, 960.0, -24.0], [0, 400.0, 599.0, 0], [0, 0, 1, 0]]),
-        "Q": np.eye(4, dtype=float),
-    }
-    cropped, updated, size, roi = center_crop_to_size(
-        maps, params, (width, height), (0, 0, width, height), OUTPUT_SIZE)
-    assert size == OUTPUT_SIZE
-    assert cropped[0][0].shape == (OUTPUT_SIZE[1], OUTPUT_SIZE[0])
-    assert roi == (0, 16, 1920, 1182)
-    assert updated["P1"][1, 2] == pytest.approx(599.0 - 16)
-    with pytest.raises(ValueError, match="smaller than fixed output"):
-        center_crop_to_size(maps, params, (width, 1000), (0, 0, width, 1000), OUTPUT_SIZE)
+# Recording 019d526d-a153: OpenCV's balance=0 estimate put the principal point at x=-1014.
+LEFT = ([624.790139973458, 624.2152151759393, 932.2435075315253, 602.7531402640246],
+        [-0.027839927758820285, 0.006908939891130612, -0.005022769583584062, 0.0008207258996401751])
+RIGHT = ([621.3426334336854, 620.8687951910734, 939.9609249457233, 594.4748748521598],
+         [-0.02687062812055272, 0.006015281246576372, -0.004124433202531433, 0.0005418034046032047])
+LEFT_TO_RIGHT = np.array([
+    [0.9999828926249654, 0.0002959001260896731, 0.005841823390190526, -0.05889717450612042],
+    [-0.00029351148840214445, 0.9999998729825803, -0.00040973873297615545, -0.00027718447003794225],
+    [-0.005841943889919944, 0.000408017081143747, 0.999982852459805, -0.0006760205803751915]])
+
+
+def fit(left_cx_shift=0.0):
+    left = (LEFT[0][:2] + [LEFT[0][2] + left_cx_shift, LEFT[0][3]], LEFT[1])
+    models = [EquidistantCameraModel(*intrinsics, *distortion) for intrinsics, distortion in (left, RIGHT)]
+    params = EquidistantCameraModel.stereo_rectify(
+        models[0], models[1], (1920, 1200), LEFT_TO_RIGHT[:, :3].copy(),
+        LEFT_TO_RIGHT[:, 3:].copy(), balance=0.0)
+    return params, fit_centered_rectification(models, params, (1920, 1200), OUTPUT_SIZE)
+
+
+def test_centered_rectification_fixes_the_unstable_opencv_principal_point():
+    raw, (params, maps) = fit()
+    assert raw["P1"][0, 2] < 0
+    width, height = OUTPUT_SIZE
+    for key in ("P1", "P2"):
+        assert params[key][0, 2] == pytest.approx((width - 1) / 2)
+        assert params[key][1, 2] == pytest.approx((height - 1) / 2)
+    assert params["P1"][0, 0] == params["P2"][0, 0]
+    assert params["P2"][0, 3] / params["P2"][0, 0] == pytest.approx(raw["P2"][0, 3] / raw["P2"][0, 0])
+    assert maps[0][0].shape == (height, width)
+    assert maps_inside_source(maps, (1920, 1200))
+    shifted = fit(1.0)[1][0]
+    assert shifted["P1"][0, 0] == pytest.approx(params["P1"][0, 0], rel=0.01)
+    assert 100 < check_horizontal_fov(params["P1"][0, 0], width) < 150
+
+
+def test_horizontal_fov_outside_the_known_rig_range_fails():
+    with pytest.raises(ValueError, match="outside 100-150 deg"):
+        check_horizontal_fov(2000.0, 1920)
+    with pytest.raises(ValueError, match="outside 100-150 deg"):
+        check_horizontal_fov(200.0, 1920)
+
+
+def test_vignette_rejects_pixels_black_in_every_sample():
+    peak = np.full((100, 100), 120, np.uint8)
+    peak[0, :50] = 3
+    assert check_vignette(peak, "left") == pytest.approx(0.005)
+    peak[:10, :10] = 0
+    with pytest.raises(ValueError, match="black in every sampled frame"):
+        check_vignette(peak, "left")

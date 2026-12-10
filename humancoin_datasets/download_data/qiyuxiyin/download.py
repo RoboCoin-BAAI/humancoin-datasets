@@ -7,12 +7,14 @@ pilot is one ``.tar`` and is stored as ``{batch}/{session}/{session}.tar``.
 
 import argparse
 import csv
+import json
 from pathlib import Path
+import shutil
 import tempfile
 from urllib.parse import urlsplit
 
 from humancoin_datasets.download_data.base.batch import batch_name
-from humancoin_datasets.download_data.downloader import KS3Downloader
+from humancoin_datasets.download_data.downloader import KS3Downloader, RECEIPT
 from humancoin_datasets.download_data.gigaai.inventory import default_config, default_tool
 from humancoin_datasets.download_data.qiyuxiyin.inventory import SOURCE, local_directory_name
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
@@ -58,11 +60,32 @@ def read_clip_batch(batch_csv):
 
 
 def require_archive_parts(path):
-    """A unit download is complete when its tar parts are numbered from part-000."""
-    names = sorted(item.name for item in Path(path).iterdir()
+    """A unit download is complete when its tar parts are numbered from part-000.
+
+    When ``.ks3_download.json`` exists, every recorded ``dataset.tar.part-*`` must
+    be present at the recorded size. Missing directories raise ``RuntimeError`` so
+    pipeline reuse checks can fall through to a fresh download.
+    """
+    path = Path(path)
+    if path.is_symlink() or not path.is_dir():
+        raise RuntimeError(f"Dataset archive parts are missing or not numbered from part-000: {path}")
+    receipt = path / RECEIPT
+    if receipt.is_file():
+        files = json.loads(receipt.read_text(encoding="utf-8")).get("files") or {}
+        names = sorted(name for name in files if name.startswith("dataset.tar.part-"))
+        expected = [f"dataset.tar.part-{index:03d}" for index in range(len(names))]
+        if not names or names != expected:
+            raise RuntimeError(f"Dataset archive parts are missing or not numbered from part-000: {path}")
+        for name in names:
+            item = path / name
+            if not item.is_file() or item.stat().st_size != files[name] or item.stat().st_size <= 0:
+                raise RuntimeError(
+                    f"Dataset archive parts are missing or not numbered from part-000: {path}")
+        return
+    names = sorted(item.name for item in path.iterdir()
                    if item.is_file() and item.name.startswith("dataset.tar.part-"))
     expected = [f"dataset.tar.part-{index:03d}" for index in range(len(names))]
-    if not names or names != expected or any((Path(path) / name).stat().st_size <= 0 for name in names):
+    if not names or names != expected or any((path / name).stat().st_size <= 0 for name in names):
         raise RuntimeError(f"Dataset archive parts are missing or not numbered from part-000: {path}")
 
 
@@ -88,6 +111,19 @@ def download_dataset(source, downloader, client):
     """Download one unit directory or one pilot tar."""
     if source.endswith(".tar"):
         return download_pilot(source, downloader.output_root, client)
+    name = local_directory_name(source)
+    if name is None:
+        raise ValueError(f"Not a qiyuxiyin dataset directory: {source}")
+    destination = Path(downloader.output_root) / name
+    # Incomplete local units must be removed; the shared downloader refuses reuse
+    # without replacing the directory.
+    if destination.exists():
+        try:
+            require_archive_parts(destination)
+        except RuntimeError:
+            if destination.is_symlink() or not destination.is_dir():
+                raise
+            shutil.rmtree(destination)
     result = downloader.download(source)
     require_archive_parts(result.path)
     return result.path, result.reused
