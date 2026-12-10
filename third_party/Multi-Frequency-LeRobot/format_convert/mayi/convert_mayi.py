@@ -299,7 +299,7 @@ def write_segment(work: Path, *, source: Path, episode_index: int, segment_index
     tasks = row.get("tasks") or []
     task_text = tasks[0] if tasks else f"mayi_episode_{episode_index}"
     write_json(work / "meta" / "info.json", dict(
-        codebase_version="v3.1", robot_type="ego",
+        codebase_version="v2.1", robot_type="ego",
         total_episodes=1, total_frames=int(count), total_tasks=1, total_videos=len(video_features),
         total_chunks=1, chunks_size=1000, fps=fps, splits={"train": "0:1"},
         master_feature="observation.images.head_left_rectified",
