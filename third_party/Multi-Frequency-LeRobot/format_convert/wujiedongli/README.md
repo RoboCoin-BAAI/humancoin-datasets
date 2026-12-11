@@ -28,4 +28,4 @@ python third_party/Multi-Frequency-LeRobot/format_convert/wujiedongli/convert_wu
 
 源任务须已完整下载。`--resume` 会复用已完成且与源任务匹配的 `task-*-episode_XXXXXX` 目录。
 
-批处理依次下载、转换、用 HumanCoin 加载检查、运行 Argus 生成结构化标注并分类上传。指定 `--delete-local` 时，在上传与批次清单核验通过后删除本地数据。
+批处理按原始 task 下载和准备 NVIDIA 中间数据。每个 worker 逐条导出 episode，完成 HumanCOIN 加载检查、Argus 标注和 KS3 上传校验后，再处理下一条。整批全部成功后才发布 `final_batch_csv`。指定 `--delete-local` 时，在批次清单回读校验通过后删除本地数据。

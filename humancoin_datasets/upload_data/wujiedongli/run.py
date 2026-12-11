@@ -30,12 +30,38 @@ def read_metadata(path):
     return value
 
 
-def converted_episodes(batch):
-    for entry in sorted(batch.glob("task-*")):
-        match = FLAT_EPISODE.fullmatch(entry.name)
-        if match is None or entry.is_symlink() or not entry.is_dir():
-            raise ValueError(f"Invalid conversion directory: {entry}")
-        yield entry, match[1], match[2]
+def plan_episode(sample, destination):
+    match = FLAT_EPISODE.fullmatch(sample.name)
+    if match is None or sample.is_symlink() or not sample.is_dir():
+        raise ValueError(f"Invalid conversion directory: {sample}")
+    task, episode = match.groups()
+    info = read_metadata(sample / "meta/info.json")
+    source = read_metadata(sample / "meta/episodes.jsonl")
+    if (info.get("codebase_version") != "v2.1" or info.get("total_episodes") != 1
+            or source.get("episode_index") != 0):
+        raise ValueError(f"Episode metadata disagrees with the converted path: {sample}")
+    features = info.get("features")
+    if not isinstance(features, dict) or not all(
+        isinstance(features.get(key), dict) and features[key].get("dtype") == "video" for key in STEREO_KEYS
+    ):
+        raise ValueError(f"Expected both head camera videos: {sample}")
+    labels = read_metadata(sample / ANNOTATION)
+    scene = labels.get("scene_classification")
+    area = scene.get("area") if isinstance(scene, dict) else None
+    common_task = labels.get("common_task_name")
+    if not is_group_label(area) or not is_group_label(common_task) or not common_task.endswith("_task"):
+        raise ValueError(f"Invalid area or common_task_name: {sample / ANNOTATION}")
+    task_name = labels.get("task_name")
+    if task_name is None:
+        task_name = "other_task"
+    if isinstance(task_name, str):
+        task_name = re.sub(r"[\s-]+", "_", task_name.strip().lower())
+    if not is_group_label(task_name):
+        raise ValueError(f"Invalid task_name: {sample / ANNOTATION}")
+    group = publication_group(sample, info, STEREO_KEYS[0], area, common_task)
+    name = f"l1_{area}_{task_name}_{task}_{episode}"
+    target = prefix(f"{destination}{group}/{name}")
+    return sample, f"{SOURCE}{task}/", target, info, f"HumanCOIN/{name}"
 
 
 def plan(batch, destination):
@@ -45,62 +71,42 @@ def plan(batch, destination):
         raise ValueError(f"Expected a local converted batch directory: {batch}")
 
     items, targets, sources = [], set(), set()
-    for sample, task, episode in converted_episodes(batch.resolve()):
-        index = int(episode.removeprefix("episode_"))
-        if (task, index) in sources:
-            raise ValueError(f"Duplicate converted episode: {task}/{episode}")
-        sources.add((task, index))
-        info = read_metadata(sample / "meta/info.json")
-        source = read_metadata(sample / "meta/episodes.jsonl")
-        if (info.get("codebase_version") != "v2.1" or info.get("total_episodes") != 1
-                or source.get("episode_index") != 0):
-            raise ValueError(f"Episode metadata disagrees with the converted path: {sample}")
-        features = info.get("features")
-        if not isinstance(features, dict) or not all(
-            isinstance(features.get(key), dict) and features[key].get("dtype") == "video" for key in STEREO_KEYS
-        ):
-            raise ValueError(f"Expected both head camera videos: {sample}")
-        labels = read_metadata(sample / ANNOTATION)
-        scene = labels.get("scene_classification")
-        area = scene.get("area") if isinstance(scene, dict) else None
-        common_task = labels.get("common_task_name")
-        if not is_group_label(area) or not is_group_label(common_task) or not common_task.endswith("_task"):
-            raise ValueError(f"Invalid area or common_task_name: {sample / ANNOTATION}")
-        task_name = labels.get("task_name")
-        if task_name is None:
-            task_name = "other_task"
-        if isinstance(task_name, str):
-            task_name = re.sub(r"[\s-]+", "_", task_name.strip().lower())
-        if not is_group_label(task_name):
-            raise ValueError(f"Invalid task_name: {sample / ANNOTATION}")
-        group = publication_group(sample, info, STEREO_KEYS[0], area, common_task)
-        name = f"l1_{area}_{task_name}_{task}_{episode}"
-        target = prefix(f"{destination}{group}/{name}")
+    for sample in sorted(batch.resolve().glob("task-*")):
+        item = plan_episode(sample, destination)
+        _, source, target, _, _ = item
+        episode_index = int(sample.name.rsplit("_", 1)[-1])
+        if (source, episode_index) in sources:
+            raise ValueError(f"Duplicate converted episode: {sample}")
         if target in targets:
             raise ValueError(f"Duplicate upload destination: {target}")
+        sources.add((source, episode_index))
         targets.add(target)
-        items.append((sample, f"{SOURCE}{task}/", target, info, f"HumanCOIN/{name}"))
+        items.append(item)
     if not items:
         raise ValueError(f"No converted episodes in {batch}")
     return items
 
 
-def upload_batch(items, batch_id, destination, csv_directory, client, *, load_checked=False):
-    rows, receipts = [], []
-    for sample, source, target, info, repo_id in items:
+def upload_episode(item, client):
+    sample, _, target, _, _ = item
+    receipt = client.upload_directory(sample, target, recursive_copy=True, exclude=("annotation/argus",))
+    print(f"Verified {receipt['files']} files at {target}", flush=True)
+    return receipt
+
+
+def upload_batch(items, batch_id, destination, csv_directory, client):
+    rows = []
+    for item in items:
+        sample, source, target, info, repo_id = item
         try:
-            if not load_checked:
-                validate_dataset_load(sample, repo_id, info, mode="sampled")
-            receipt = client.upload_directory(sample, target, recursive_copy=True, exclude=("annotation/argus",))
-            print(f"Verified {receipt['files']} files at {target}", flush=True)
+            validate_dataset_load(sample, repo_id, info, mode="sampled")
+            upload_episode(item, client)
             rows.append((source, target))
-            receipts.append((sample, receipt))
         except (OSError, ValueError, RuntimeError) as error:
             print(f"Upload failed for {sample}: {error}", file=sys.stderr, flush=True)
     if len(rows) != len(items):
         raise RuntimeError(f"Uploaded {len(rows)} of {len(items)} episodes in {batch_id}")
-    csv_uri = publish(rows, batch_id, destination, csv_directory, client)
-    return csv_uri, receipts
+    return publish(rows, batch_id, destination, csv_directory, client)
 
 
 def main(argv=None):

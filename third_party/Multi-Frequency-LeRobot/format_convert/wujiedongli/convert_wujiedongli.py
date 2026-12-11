@@ -1,6 +1,7 @@
 """Export each Wujiedongli episode as a compact HumanCOIN v2.1 dataset."""
 
 import argparse
+from contextlib import ExitStack
 import errno
 import importlib.util
 import json
@@ -363,7 +364,7 @@ def convert_episode(source, stage, info, episode, stats, features, task_names, s
     write_dataset_manifest(stage, result, source.name, calibration)
 
 
-def convert(source, output, *, ffmpeg=None, resume=False):
+def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
     source, output = Path(source).expanduser().resolve(), Path(output).expanduser().resolve()
     if output.is_relative_to(source):
         raise ValueError(f"Task output must be a directory outside the source: {output}")
@@ -380,7 +381,7 @@ def convert(source, output, *, ffmpeg=None, resume=False):
     features = feature_specs(info)
     output.mkdir(parents=True, exist_ok=True)
     start = converted = failed = 0
-    pending = []
+    ready = []
     for row in episodes:
         start_index, start = start, start + row["length"]
         ep = row["episode_index"]
@@ -395,18 +396,22 @@ def convert(source, output, *, ffmpeg=None, resume=False):
                 if (len(existing) != 1 or existing[0].get("length") != row["length"]
                         or metadata.get("total_frames") != row["length"]):
                     raise ValueError(f"Existing episode does not match its source: {target}")
+                ready.append((row, start_index, target, True))
                 continue
             if target.exists() or target.is_symlink():
                 raise FileExistsError(f"Refusing to overwrite: {target}")
-            pending.append((row, start_index, target))
+            ready.append((row, start_index, target, False))
         except Exception as error:
             failed += 1
             print(f"Failed {target}: {error}", file=sys.stderr, flush=True)
 
-    if pending:
-        with TemporaryDirectory(prefix=f".{source.name}.nvidia-", dir=output) as temp:
+    with ExitStack() as stack:
+        intermediate = v21 = None
+        if any(not reused for _, _, _, reused in ready):
+            temp = stack.enter_context(TemporaryDirectory(prefix=f".{source.name}.nvidia-", dir=output))
             intermediate, v21 = run_nvidia_conversion(source, Path(temp), info, episodes, tasks)
-            for row, start_index, target in pending:
+        for row, start_index, target, reused in ready:
+            if not reused:
                 ep = row["episode_index"]
                 try:
                     relative = v21["data_path"].format(episode_chunk=ep // v21["chunks_size"], episode_index=ep)
@@ -421,9 +426,11 @@ def convert(source, output, *, ffmpeg=None, resume=False):
                 except Exception as error:
                     failed += 1
                     print(f"Failed {target}: {error}", file=sys.stderr, flush=True)
-                else:
-                    converted += 1
-                    print(f"{target}: {row['length']} master frames", flush=True)
+                    continue
+                converted += 1
+                print(f"{target}: {row['length']} master frames", flush=True)
+            if on_episode is not None:
+                on_episode(target)
     return converted, failed
 
 

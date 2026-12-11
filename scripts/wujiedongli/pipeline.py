@@ -20,13 +20,14 @@ from humancoin_datasets.download_data.base.run import read_batch
 from humancoin_datasets.download_data.downloader import RECEIPT, KS3Downloader
 from humancoin_datasets.download_data.wujiedongli.inventory import SOURCE, TASK
 from humancoin_datasets.upload_data.base.cleanup import file_sizes
+from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
 from humancoin_datasets.upload_data.wujiedongli.run import (
-    ANNOTATION, DESTINATION, FLAT_EPISODE, STEREO_KEYS, plan, read_metadata, upload_batch,
+    ANNOTATION, DESTINATION, FLAT_EPISODE, STEREO_KEYS, plan_episode, read_metadata, upload_episode,
 )
 
 
-CONVERTER = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/wujiedongli/convert_wujiedongli.py"
+sys.path.insert(0, str(REPO / "third_party/Multi-Frequency-LeRobot"))
 ARGUS = REPO / "third_party/argus/review/base/run.py"
 DEFAULT_ROOT = Path.home() / "data/wujiedongli_humancoin"
 
@@ -49,31 +50,44 @@ def batch_sources(batch, local_csv, client):
     return sources
 
 
-def process_task(source, output, report, downloader, args):
+def convert_task(raw, output, *, ffmpeg, on_episode):
+    from format_convert.wujiedongli.convert_wujiedongli import convert
+
+    return convert(raw, output, ffmpeg=ffmpeg, resume=True, on_episode=on_episode)
+
+
+def process_task(source, output, report, downloader, args, client):
     task = source.rstrip("/").rsplit("/", 1)[-1]
     raw = downloader.download(source).path
     print(f"{task}: converting {raw}", flush=True)
-    run_logged_command([sys.executable, str(CONVERTER), "--source", str(raw), "--output-dir", str(output),
-                        "--ffmpeg", args.ffmpeg, "--resume"], report / f"{task}_convert.log", cwd=REPO)
     count = read_metadata(raw / "meta/info.json")["total_episodes"]
     if type(count) is not int or count < 1:
         raise ValueError(f"Invalid episode count: {raw}")
-    episodes = [output / f"{task}-episode_{index:06d}" for index in range(count)]
-    for episode in episodes:
-        if episode.is_symlink() or not episode.is_dir():
+    episodes = {output / f"{task}-episode_{index:06d}" for index in range(count)}
+    if set(output.glob(f"{task}-episode_*")) - episodes:
+        raise ValueError(f"Unexpected converted episodes for {task}: {output}")
+    uploaded = {}
+
+    def process_episode(episode):
+        if episode not in episodes or episode in uploaded or episode.is_symlink() or not episode.is_dir():
             raise ValueError(f"Expected a converted episode directory: {episode}")
         print(f"{episode.name}: checking HumanCoin load", flush=True)
         run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
                             "--dataset", str(episode), "--mode", "sampled"],
                            report / f"{episode.name}_load.log", cwd=REPO)
-    for episode in episodes:
         video = episode / f"videos/chunk-000/{STEREO_KEYS[0]}/episode_000000.mp4"
         print(f"{episode.name}: annotating or validating existing annotation", flush=True)
         run_logged_command([sys.executable, str(ARGUS), "--data", str(video), "--output", str(episode / ANNOTATION),
                             "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", str(args.cap),
                             "--retry-once"],
                            report / f"{episode.name}_annotate.log", cwd=REPO)
-    return episodes
+        item = plan_episode(episode, args.destination)
+        uploaded[episode] = (item[2], upload_episode(item, client))
+
+    _, failed = convert_task(raw, output, ffmpeg=shutil.which(args.ffmpeg), on_episode=process_episode)
+    if failed or set(uploaded) != episodes:
+        raise RuntimeError(f"{task}: verified {len(uploaded)} of {count} episodes")
+    return uploaded
 
 
 def cleanup_batch(sources, raw, receipts):
@@ -117,23 +131,26 @@ def run_batch(batch, sources, args, client):
             if match is None or match[1] not in names:
                 raise ValueError(f"Unexpected conversion directory: {entry}")
         downloader = KS3Downloader(raw, args.ks3_tool, args.ks3_config, args.jobs)
-        episodes, failures = set(), 0
+        rows, receipts, failures = [], [], 0
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            pending = {pool.submit(process_task, source, output, report, downloader, args): source
+            pending = {pool.submit(process_task, source, output, report, downloader, args, client): source
                        for source in sources}
             for future in as_completed(pending):
+                source = pending[future]
                 try:
-                    episodes.update(future.result())
+                    uploaded = future.result()
                 except (OSError, ValueError, RuntimeError, KeyError) as error:
                     failures += 1
-                    print(f"Failed {pending[future]}: {error}", file=sys.stderr, flush=True)
+                    print(f"Failed {source}: {error}", file=sys.stderr, flush=True)
+                else:
+                    for episode, (target, receipt) in uploaded.items():
+                        rows.append((source, target))
+                        receipts.append((episode, receipt))
         if failures:
-            raise RuntimeError(f"{failures} of {len(sources)} tasks failed before upload")
-        items = plan(output, args.destination)
-        if {sample for sample, *_ in items} != episodes:
+            raise RuntimeError(f"{failures} of {len(sources)} tasks failed; batch CSV was not published")
+        if {sample for sample, _ in receipts} != set(output.glob("task-*")):
             raise ValueError(f"Converted episodes do not match the source batch: {output}")
-        _, receipts = upload_batch(items, batch, args.destination, args.output_root / "final_batch_csv", client,
-                                   load_checked=True)
+        publish(rows, batch, args.destination, args.output_root / "final_batch_csv", client)
         if args.delete_local:
             cleanup_batch(sources, raw, receipts)
             print(f"{batch}: removed verified local task directories", flush=True)

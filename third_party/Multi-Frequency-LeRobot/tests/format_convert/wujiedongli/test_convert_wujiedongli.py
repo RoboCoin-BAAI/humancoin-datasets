@@ -156,8 +156,16 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
     second_output = output.with_name("task-1-episode_000001")
     shutil.rmtree(second_output)
     (output / "existing_annotation.json").write_text("{}")
-    assert converter.main(["--source", str(batch), "--output-dir", str(converted),
-                           "--ffmpeg", sys.executable, "--resume"]) == 0
+    processed = []
+
+    def on_episode(sample):
+        if sample == output:
+            assert not second_output.exists()
+        assert (sample / "meta/info.json").is_file()
+        processed.append(sample)
+
+    assert converter.convert(source, converted, ffmpeg=sys.executable, resume=True, on_episode=on_episode) == (1, 0)
+    assert processed == [output, second_output]
     assert (output / "existing_annotation.json").is_file() and (second_output / "meta/info.json").is_file()
     assert len(nvidia_calls) == 2 and all(not path.exists() for path in nvidia_calls)
     assert converter.main(["--source", str(batch), "--output-dir", str(converted), "--resume"]) == 0
