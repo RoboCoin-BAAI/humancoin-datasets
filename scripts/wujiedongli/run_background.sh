@@ -26,7 +26,7 @@ if [[ "$1" == --help || "$1" == -h ]]; then
     exec "$python_bin" scripts/wujiedongli/pipeline.py "$@"
 fi
 
-log_dir="${WUJIEDONGLI_LOG_DIR:-$HOME/data/wujiedongli-1/pipeline}"
+log_dir="${WUJIEDONGLI_LOG_DIR:-$HOME/data/wujiedongli_humancoin/pipeline}"
 mkdir -p "$log_dir"
 log_file="$(mktemp "$log_dir/background_XXXXXXXX.log")"
 pid_file="${log_file%.log}.pid"

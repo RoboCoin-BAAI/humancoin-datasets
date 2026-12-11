@@ -22,7 +22,7 @@ uv pip install --python nvidia/.venv/bin/python -r nvidia/pyproject.toml
 ```bash
 python third_party/Multi-Frequency-LeRobot/format_convert/wujiedongli/convert_wujiedongli.py \
   --source "$HOME/data/wujiedongli/batch_0000001/task-1000" \
-  --output-dir "$HOME/data/wujiedongli-1/batch_0000001" \
+  --output-dir "$HOME/data/wujiedongli_humancoin/batch_0000001" \
   --resume
 ```
 

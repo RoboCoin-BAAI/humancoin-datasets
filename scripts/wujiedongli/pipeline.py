@@ -28,7 +28,7 @@ from humancoin_datasets.upload_data.wujiedongli.run import (
 
 CONVERTER = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/wujiedongli/convert_wujiedongli.py"
 ARGUS = REPO / "third_party/argus/review/base/run.py"
-DEFAULT_ROOT = Path.home() / "data/wujiedongli-1"
+DEFAULT_ROOT = Path.home() / "data/wujiedongli_humancoin"
 
 
 def batch_sources(batch, local_csv, client):
