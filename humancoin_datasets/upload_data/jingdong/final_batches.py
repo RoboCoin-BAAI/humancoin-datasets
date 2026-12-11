@@ -19,8 +19,8 @@ def publish(rows, batch, destination, directory, client, csv_folder='final_batch
     pairs = sorted(set((prefix(source), prefix(target)) for source, target in rows))
     if not pairs:
         raise ValueError('No successfully uploaded datasets available for final CSV')
-    if len({source for source, _ in pairs}) != len(pairs) or len({target for _, target in pairs}) != len(pairs):
-        raise ValueError('Conflicting original/final path mappings')
+    if len({target for _, target in pairs}) != len(pairs):
+        raise ValueError('A final dataset path cannot refer to multiple sources')
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (batch + '.csv')

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+logs/
+.venv*/
+/HOME/
+/.ks3util_checkpoint/

@@ -63,7 +63,10 @@ def main(argv=None):
         info = json.loads((folder/'meta/info.json').read_text(encoding='utf-8'))
         if not isinstance(info, dict) or not isinstance(info.get('features'), dict) or not info['features']:
             raise ValueError('meta/info.json must contain feature definitions')
-        validate_dataset_load(folder, repo_id_for(folder, args.namespace), info, mode=args.mode)
+        local_id = None
+        if not folder.name.isascii() and not (folder / 'meta/readme.json').is_file():
+            local_id = f'{args.namespace}/local-dataset'
+        validate_dataset_load(folder, repo_id_for(folder, args.namespace, local_id), info, mode=args.mode)
         return 0
     except (ValueError, OSError, KeyError, RuntimeError) as error:
         print(f'Load check failed: {error}', file=sys.stderr)

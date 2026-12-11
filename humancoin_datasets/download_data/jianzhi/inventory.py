@@ -49,7 +49,7 @@ def discover(source, tool, config, workers=8):
     return sorted(sessions), sorted(skipped), len(visited)
 
 
-def write_batches(output, sessions, batch_size, metadata):
+def write_batches(output, sessions, batch_size, metadata, *, record_key="sessions"):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     if list(output.glob('batch_*.csv')) or (output / 'inventory.json').exists():
@@ -64,8 +64,9 @@ def write_batches(output, sessions, batch_size, metadata):
             writer.writerows([uri] for uri in rows)
         batches[name] = len(rows)
     (output / 'inventory.json').write_text(json.dumps(
-        dict(metadata, batch_size=batch_size, total_sessions=len(sessions),
-             batches=batches, sessions=sessions), ensure_ascii=False, indent=2) + '\n',
+        dict(metadata, batch_size=batch_size, batches=batches,
+             **{f'total_{record_key}': len(sessions), record_key: sessions}),
+        ensure_ascii=False, indent=2) + '\n',
         encoding='utf-8')
     return batches
 
