@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -56,7 +57,9 @@ def now():
 
 
 def command(arguments, stream=None):
-    subprocess.run([str(value) for value in arguments], cwd=REPO, check=True,
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(REPO), env.get("PYTHONPATH"))))
+    subprocess.run([str(value) for value in arguments], cwd=REPO, check=True, env=env,
                    stdout=stream, stderr=subprocess.STDOUT if stream else None)
 
 

@@ -397,7 +397,9 @@ def load_audio(source, boot0, fps, ffmpeg):
         return None
     timing = json.loads((source / "derived/audio_timing.json").read_text(encoding="utf-8"))
     rate, channels = int(timing["sample_rate"]), int(timing["channels"])
-    valid = int(timing["valid_samples"])
+    # Some packages claim more valid samples than the re-encoded AAC holds; never read codec padding.
+    valid = min(int(timing["valid_samples"]),
+                int(timing.get("output_playable_samples", timing["valid_samples"])))
     if rate <= 0 or channels <= 0 or valid <= 0:
         raise ValueError(f"Invalid audio timing: {timing}")
     result = subprocess.run(
