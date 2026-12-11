@@ -11,8 +11,8 @@ estimators in order for each segment:
 3. OpenVINS (``lerobot_vio.L1.run``) if both Basalt paths fail
 
 Only a stable track (status ``done``) stops the cascade for that segment.
-If the first segment (``..._1``) fails all three, the whole episode is discarded
-and later segments are not attempted. Face blur is not run; annotation uses
+If any segment fails all three methods, the whole episode is discarded and
+later segments are not attempted. Face blur is not run; annotation uses
 ``--retry-once`` (one paid retry). If annotation still fails, the whole episode
 is skipped and the batch continues with the next episode.
 Local raw data and converted segments are deleted after verified upload by default.
@@ -129,9 +129,32 @@ def skipped_row(batch, result):
                 error=error, source=result.get("identity", {}).get("source"), time=now())
 
 
-def completed_rows(paths, results):
-    """One row per uploaded segment. An episode with no upload keeps its original path."""
-    by_episode = {result.get("episode"): result for result in results}
+def completed_rows(paths, results, report=None):
+    """One row per uploaded segment. An episode with no upload keeps its original path.
+
+    Merge in-memory results with on-disk done receipts so mid-batch refreshes
+    do not temporarily drop already-uploaded episodes.
+    """
+    by_episode = {result.get("episode"): result for result in results if result.get("episode")}
+    if report is not None:
+        for path in Path(report).glob("episode_*.json"):
+            if "failure" in path.name:
+                continue
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            name = record.get("episode") or path.stem
+            if record.get("status") != "done":
+                continue
+            if name not in by_episode:
+                by_episode[name] = record
+            else:
+                # Prefer a receipt that already has upload destinations.
+                current = ((by_episode[name].get("stages") or {}).get("upload") or {}).get("result") or []
+                saved = ((record.get("stages") or {}).get("upload") or {}).get("result") or []
+                if not current and saved:
+                    by_episode[name] = record
     rows = []
     for source in paths:
         name = source.rstrip("/").rsplit("/", 1)[-1]
@@ -164,7 +187,7 @@ def publish_completed_csv(client, report, batch_id, destination, paths, results)
     """Publish finished uploads under destination/final_batch_csv/ (Jingdong name)."""
     local = report / (batch_id + "_completed.csv")
     # Only rows that actually landed on KS3, matching Jingdong final CSV semantics.
-    rows = [(source, dest) for source, dest in completed_rows(paths, results) if dest]
+    rows = [(source, dest) for source, dest in completed_rows(paths, results, report) if dest]
     write_completed_csv(local, rows)
     uri = prefix(destination) + "final_batch_csv/" + batch_id + ".csv"
     client.copy(str(local), uri)
@@ -561,11 +584,9 @@ def run_segment_vio_cascade(args, source, log, segment):
 
 
 def run_episode_vio_cascade(args, source, log, converted):
-    """Run the cascade on every segment; abort the episode if ..._1 fails all three."""
+    """Run the cascade on every segment; abort the episode if any segment fails all three."""
     ordered = sorted(converted, key=segment_suffix)
-    first = ordered[0]
     rows = []
-    quality_failures = []
     for segment in ordered:
         result = run_segment_vio_cascade(args, source, log, segment)
         rows.append(dict(segment=segment.name, status=result.get("status"),
@@ -575,15 +596,11 @@ def run_episode_vio_cascade(args, source, log, converted):
                                    for attempt in result.get("attempts") or []]))
         if result.get("status") == "done":
             continue
-        if segment == first or segment_suffix(segment) == segment_suffix(first):
-            raise RuntimeError(
-                f"{segment.name} failed Basalt+IMU, Basalt-VO, and OpenVINS; "
-                f"discarding episode without processing later segments "
-                f"({', '.join(result.get('reasons') or [])})")
-        quality_failures.append(dict(segment=segment.name,
-                                     reasons=list(result.get("reasons") or [])))
-        print(f"{segment.name}: all VIO methods failed; continue later segments", flush=True)
-    return dict(segments=rows, quality_failures=quality_failures)
+        raise RuntimeError(
+            f"{segment.name} failed Basalt+IMU, Basalt-VO, and OpenVINS; "
+            f"discarding episode without processing later segments "
+            f"({', '.join(result.get('reasons') or [])})")
+    return dict(segments=rows, quality_failures=[])
 
 
 def annotation_credentials():
