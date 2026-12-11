@@ -178,7 +178,7 @@ def run_logged_stage(stage, args, raw, converted, annotation, stream):
         values = [args.python, "-m", "humancoin_datasets.lerobot_vio.zhangyudongli.run",
                   "--source", converted, "--openvins-root", args.openvins_root,
                   "--stereo-tolerance-s", "0.001", "--time-offset-mode", "estimate",
-                  "--timing-bootstrap", "auto", "--init-mode", "dynamic"]
+                  "--timing-bootstrap", "auto", "--init-mode", "dynamic-then-static"]
     elif stage == "blur":
         values = [args.python, "-m", "humancoin_datasets.video_privacy_blur.base",
                   "--root", converted, "--device", "cpu", "--weights", args.blur_weights,
