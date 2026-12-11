@@ -19,6 +19,7 @@ resolve_python() {
         return
     fi
     for candidate in \
+        /opt/ego/bin/python \
         "$HOME/anaconda3/envs/ego/bin/python" \
         /root/anaconda3/envs/ego/bin/python \
         /opt/conda/envs/ego/bin/python \

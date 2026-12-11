@@ -344,10 +344,15 @@ def main(argv=None):
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data/BodenAI_pipeline")
     parser.add_argument("--ks3-tool", type=Path, default=Path.home() / ".config/ks3/ks3util")
     parser.add_argument("--ks3-config", type=Path, default=Path.home() / ".config/ks3/config")
+    _default_python = (
+        "/opt/ego/bin/python" if Path("/opt/ego/bin/python").is_file()
+        else str(Path.home() / "anaconda3/envs/ego/bin/python")
+        if (Path.home() / "anaconda3/envs/ego/bin/python").is_file()
+        else sys.executable
+    )
     parser.add_argument(
         "--python",
-        default=str(Path.home() / "anaconda3/envs/ego/bin/python")
-        if (Path.home() / "anaconda3/envs/ego/bin/python").is_file() else sys.executable,
+        default=_default_python,
         help="Python for convert/annotate subprocesses")
     parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")
