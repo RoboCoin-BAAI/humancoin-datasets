@@ -78,6 +78,7 @@ HAND_POINTS = {
     "right": "observation.raw_hand_right_points",
 }
 HAND_TABLE = "derived_v1/hand_tracking_21kp_v1.csv"
+MAX_BEHIND_CAMERA_RATIO = 0.05
 SOURCE_JOINTS = (
     "WRIST",
     "THUMB_CMC", "THUMB_MCP", "THUMB_IP", "THUMB_TIP",
@@ -321,11 +322,16 @@ def rectify_geometry(cameras):
 
 
 def transform_hands(rows, count, boot, head_pose, cameras, rectify_rotation):
-    """World joints -> left RGB camera -> rectified left camera."""
+    """World joints -> left RGB camera -> rectified left camera.
+
+    A hand with any joint at or behind the rectified camera plane is stored as inactive; more
+    than ``MAX_BEHIND_CAMERA_RATIO`` of a hand's active frames suggests bad extrinsics and fails.
+    """
     left = cameras["left"]
     imu_from_camera, camera_in_imu = imu_from_opencv_camera(left)
     points = {side: np.zeros((count, 21, 3), dtype=np.float64) for side in HAND_POINTS}
     active_counts = {side: 0 for side in HAND_POINTS}
+    behind_counts = {side: 0 for side in HAND_POINTS}
     seen = {side: np.zeros(count, dtype=bool) for side in HAND_POINTS}
     if len(rows) != count * 2:
         raise ValueError(f"Hand table has {len(rows)} rows, expected {count * 2}")
@@ -355,13 +361,19 @@ def transform_hands(rows, count, boot, head_pose, cameras, rectify_rotation):
         camera = (imu_from_camera.T @ (imu - camera_in_imu).T).T
         rectified = (rectify_rotation @ camera.T).T
         if np.any(rectified[:, 2] <= 0):
-            raise ValueError(f"{side} hand at frame {index} is not in front of the rectified left camera")
+            behind_counts[side] += 1
+            continue
         points[side][index] = rectified
         active_counts[side] += 1
     for side in HAND_POINTS:
         if not seen[side].all():
             raise ValueError(f"Missing {side} hand rows")
-    return {side: values.astype(np.float32) for side, values in points.items()}, active_counts
+        tracked = active_counts[side] + behind_counts[side]
+        if behind_counts[side] > MAX_BEHIND_CAMERA_RATIO * tracked:
+            raise ValueError(f"{side} hand is behind the rectified left camera in "
+                             f"{behind_counts[side]} of {tracked} active frames")
+    return ({side: values.astype(np.float32) for side, values in points.items()},
+            active_counts, behind_counts)
 
 
 def load_imu(source):
@@ -564,7 +576,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
     cameras = load_camera_params(source)
     geometry = rectify_geometry(cameras)
     hand_rows = read_csv_rows(source / HAND_TABLE)
-    hands, active_counts = transform_hands(
+    hands, active_counts, behind_counts = transform_hands(
         hand_rows, count, boot, head_pose, cameras, geometry["R1"])
     imu_times, imu_values, imu_rate = load_imu(source)
     audio = load_audio(source, boot[0], top_fps, ffmpeg)
@@ -623,8 +635,10 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
                 coordinate_policy=(
                     "p_I = R_WI^T (p_W - t_WI); p_C = R_IC^T (p_I - t_IC); "
                     "X_rectified = R1 @ X_left_camera"),
-                note="inactive hands are zeros; supplier T_I_C unverified",
-                active_frames=active_counts[side])))
+                note=("inactive hands are zeros, including frames with a joint at or behind "
+                      "the rectified camera plane; supplier T_I_C unverified"),
+                active_frames=active_counts[side],
+                behind_camera_frames_dropped=behind_counts[side])))
         numeric.append((MOTION_FEATURES["relative_head_pose"], relative_head, POSE_NAMES, dict(
             quaternion_order="xyzw", coordinate_frame="head_at_frame_0",
             source_feature="head_pose.csv")))
@@ -755,6 +769,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
                 item_index=meta.get("item_index"),
                 supplier_title=display.get("title"),
                 active_hand_frames=active_counts,
+                behind_camera_hand_frames_dropped=behind_counts,
                 imu_samples=len(imu_times),
                 audio_samples=None if audio is None else len(audio["samples"]),
                 note=("Kannala-Brandt undistortion and stereo rectification with centered "
@@ -766,7 +781,8 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
     return dict(
         output=str(output), frames=count, measured_fps=measured_fps, top_fps=top_fps,
         baseline_m=geometry["baseline_m"],
-        active_hand_frames=active_counts, imu_samples=len(imu_times),
+        active_hand_frames=active_counts, behind_camera_hand_frames_dropped=behind_counts,
+        imu_samples=len(imu_times),
         audio_samples=None if audio is None else len(audio["samples"]),
         meta_status=meta.get("status"), features=len(features),
         face_boxes=face_boxes if privacy is not None else None)
