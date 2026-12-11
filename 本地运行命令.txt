@@ -293,9 +293,10 @@ python -m humancoin_datasets.video_privacy_blur.wuxihuazhi_inplace \
   --threads 8
 
 # 转化时直接打码（流水线默认就是这样，一次编码；单独打码只用于补打已转化的数据）
+# 输出目录已存在会报错，不会覆盖；要重转先 rm -rf 旧目录
 python third_party/Multi-Frequency-LeRobot/format_convert/wuxihuazhi/convert_wuxihuazhi.py \
   --source "$HOME/data/wuxihuazhi/probe/143424_episode_000001" \
-  --output-dir "$HOME/data/wuxihuazhi_humancoin/probe/143424_episode_000001" \
+  --output-dir "$HOME/data/wuxihuazhi_humancoin/probe_blur/143424_episode_000001" \
   --face-weights conf/models/yolov8n-face.pt --blur-device cuda
 
 # 单批流水线（ego 环境）：download→convert(含打码)→load→annotate→upload。需要 DASHSCOPE_*

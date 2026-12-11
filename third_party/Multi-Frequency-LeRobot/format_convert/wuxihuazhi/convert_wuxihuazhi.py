@@ -90,6 +90,10 @@ SOURCE_JOINTS = (
 POSE_NAMES = ["x", "y", "z", "qx", "qy", "qz", "qw"]
 POINT_NAMES = [f"{joint}_{axis}" for joint in HAND_LANDMARK_NAMES for axis in ("x", "y", "z")]
 IMU_NAMES = ["ax", "ay", "az", "gx", "gy", "gz"]
+IMU_RATE_TOLERANCE = 0.01
+IMU_MAX_GAP_PERIODS = 1.5
+IMU_MAX_OFFSET_PERIODS = 0.6
+IMU_MAX_TRIMMED_SAMPLES = 8
 EYE_WIDTH = 1920
 EYE_HEIGHT = 1200
 AUDIO_KEY = "observation.headband_microphone"
@@ -376,22 +380,53 @@ def transform_hands(rows, count, boot, head_pose, cameras, rectify_rotation):
             active_counts, behind_counts)
 
 
+def imu_stream(rows, name):
+    stamps = np.asarray([int(row["timestamp_ns"]) for row in rows], dtype=np.int64)
+    if np.any(np.diff(stamps) <= 0):
+        raise ValueError(f"{name} timestamps must be strictly increasing")
+    values = np.asarray([[float(row["x"]), float(row["y"]), float(row["z"])] for row in rows],
+                        dtype=np.float64)
+    return stamps, values
+
+
+def align_gyro(accel_stamps, gyro_stamps, gyro_values):
+    """Resample gyro onto accel stamps when the sensors sample on offset clocks.
+
+    Some devices interleave accel and gyro half a period apart, or jitter by a few
+    hundred nanoseconds. Both streams must still be continuous at the same rate.
+    """
+    if len(accel_stamps) < 2 or len(gyro_stamps) < 2:
+        raise ValueError("Accel and gyro timestamps differ")
+    period = float(np.median(np.diff(accel_stamps)))
+    gyro_period = float(np.median(np.diff(gyro_stamps)))
+    if abs(gyro_period - period) > IMU_RATE_TOLERANCE * period:
+        raise ValueError(f"Accel and gyro rates differ: {1e9 / period:.1f} vs {1e9 / gyro_period:.1f} Hz")
+    for stamps, name in ((accel_stamps, "Accel"), (gyro_stamps, "Gyro")):
+        if np.diff(stamps).max() > IMU_MAX_GAP_PERIODS * period:
+            raise ValueError(f"{name} has a sample gap")
+    keep = (accel_stamps >= gyro_stamps[0]) & (accel_stamps <= gyro_stamps[-1])
+    if keep.sum() < 2 or (~keep).sum() > IMU_MAX_TRIMMED_SAMPLES:
+        raise ValueError("Accel and gyro timestamps differ")
+    stamps = accel_stamps[keep]
+    right = np.searchsorted(gyro_stamps, stamps).clip(1, len(gyro_stamps) - 1)
+    nearest = np.minimum(np.abs(gyro_stamps[right] - stamps), np.abs(stamps - gyro_stamps[right - 1]))
+    if nearest.max() > IMU_MAX_OFFSET_PERIODS * period:
+        raise ValueError(f"Accel and gyro timestamps differ by {nearest.max() / 1e6:.3f} ms")
+    values = np.column_stack([np.interp(stamps, gyro_stamps, gyro_values[:, axis]) for axis in range(3)])
+    return keep, values
+
+
 def load_imu(source):
     accel = read_csv_rows(source / "accel.csv")
     gyro = read_csv_rows(source / "gyro.csv")
     if not accel or not gyro:
         raise ValueError("Missing IMU CSV")
-    if [row["timestamp_ns"] for row in accel] != [row["timestamp_ns"] for row in gyro]:
-        raise ValueError("Accel and gyro timestamps differ")
-    stamps = np.asarray([int(row["timestamp_ns"]) for row in accel], dtype=np.int64)
-    if np.any(np.diff(stamps) <= 0):
-        raise ValueError("IMU timestamps must be strictly increasing")
-    values = np.empty((len(accel), 6), dtype=np.float64)
-    for index, (a_row, g_row) in enumerate(zip(accel, gyro)):
-        values[index] = [
-            float(a_row["x"]), float(a_row["y"]), float(a_row["z"]),
-            float(g_row["x"]), float(g_row["y"]), float(g_row["z"]),
-        ]
+    stamps, accel_values = imu_stream(accel, "Accel")
+    gyro_stamps, gyro_values = imu_stream(gyro, "Gyro")
+    if len(stamps) != len(gyro_stamps) or np.any(stamps != gyro_stamps):
+        keep, gyro_values = align_gyro(stamps, gyro_stamps, gyro_values)
+        stamps, accel_values = stamps[keep], accel_values[keep]
+    values = np.hstack([accel_values, gyro_values])
     if not np.isfinite(values).all():
         raise ValueError("IMU has non-finite values")
     times = (stamps - stamps[0]) / 1e9

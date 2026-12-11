@@ -195,19 +195,47 @@ bash scripts/qiyuxiyin/run_background.sh \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg
 wuxihuazhi
+# 运行前检查：代码最新、GPU、打码依赖、KS3 工具、标注密钥（nohup 会继承当前 shell 的环境变量）
+cd ~/humancoin-datasets && git pull && git status --short
+nvidia-smi
+/opt/ego/bin/python -c "import ultralytics, cv2; print('ok')"
+ls /opt/ks3/ks3util-2.18 /opt/ks3/ks3util-config-team conf/models/yolov8n-face.pt
+test -n "$DASHSCOPE_API_KEY" && test -n "$DASHSCOPE_BASE_URL" && echo dashscope-ok
+
 # 单批 pipeline：download(只下转化用到的文件)→convert(去畸变+立体矫正+人脸打码，一次编码)→load→annotate→upload。需要 DASHSCOPE_*
-# batch_csv 需已在 ks3://.../wuxihuazhi/batch_csv/（或加 --prepare-batches）
+# 第一次运行加 --prepare-batches：生成清单（共 130 批、12913 条）并上传到 ks3://.../wuxihuazhi/batch_csv/；之后不用再加
 /opt/ego/bin/python -u scripts/wuxihuazhi/pipeline.py \
   --batch-id 1 \
   --workers 2 \
   --sample-fps 1 \
   --blur-device cuda \
   --retry-once \
+  --prepare-batches \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg
 
-# 后台按批运行（1–131 批）
+# 后台按批运行（1–130 批）。日志 ~/logs/wuxihuazhi/pipeline_*.log，报告 ~/data/wuxihuazhi_pipeline/batch_XXXXXXX/
 bash scripts/wuxihuazhi/run_background.sh \
-  --start-batch 1 --end-batch 131 --workers 4 --sample-fps 1 --blur-device cuda --delete-local --retry-once \
+  --start-batch 1 --end-batch 130 --workers 4 --sample-fps 1 --blur-device cuda --delete-local --retry-once \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg
+
+# 没有 GPU 时用 CPU 打码：--blur-device cpu。workers × blur-threads 不要超过容器 CPU 配额（nproc 显示的是宿主机核数）
+# 配额 = cfs_quota_us / cfs_period_us；当前服务器 1600000 / 100000 = 16 核，用 4 × 4
+# 本地实测同一条 780 帧双目 episode：CUDA 82 s，CPU（8 线程）148 s
+cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo "$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us) $(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)"
+/opt/ego/bin/python -u scripts/wuxihuazhi/pipeline.py \
+  --batch-id 1 \
+  --workers 4 \
+  --sample-fps 1 \
+  --blur-device cpu \
+  --blur-threads 4 \
+  --retry-once \
+  --prepare-batches \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg
+
+bash scripts/wuxihuazhi/run_background.sh \
+  --start-batch 1 --end-batch 130 --workers 4 --sample-fps 1 --blur-device cpu --blur-threads 4 --delete-local --retry-once \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg
