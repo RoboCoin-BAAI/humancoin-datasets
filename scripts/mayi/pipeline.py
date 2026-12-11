@@ -350,11 +350,21 @@ def main(argv=None):
                         help="Shared local mirror of the Mayi dataset root")
     parser.add_argument("--ks3-tool", type=Path, default=Path.home() / ".config/ks3/ks3util")
     parser.add_argument("--ks3-config", type=Path, default=Path.home() / ".config/ks3/config")
+    def default_python():
+        candidates = (
+            Path("/opt/ego/bin/python"),
+            Path.home() / "anaconda3/envs/ego/bin/python",
+            Path(sys.executable),
+        )
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+        return sys.executable
+
     parser.add_argument(
         "--python",
-        default=str(Path.home() / "anaconda3/envs/ego/bin/python")
-        if (Path.home() / "anaconda3/envs/ego/bin/python").is_file() else sys.executable,
-        help="Python for convert/annotate subprocesses (needs OpenCV for Mayi undistort)")
+        default=default_python(),
+        help="Python for convert/annotate subprocesses (prefers /opt/ego/bin/python)")
 
     parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")

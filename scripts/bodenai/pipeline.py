@@ -362,7 +362,10 @@ def main(argv=None):
         "--python",
         default=_default_python,
         help="Python for convert/annotate subprocesses")
-    parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
+    parser.add_argument(
+        "--ffmpeg",
+        default="/opt/ego/bin/ffmpeg" if Path("/opt/ego/bin/ffmpeg").is_file()
+        else "/usr/bin/ffmpeg")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=8)
