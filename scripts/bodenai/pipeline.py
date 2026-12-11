@@ -342,8 +342,16 @@ def main(argv=None):
     parser.add_argument("--raw-root", type=Path, default=Path.home() / "data/BodenAI")
     parser.add_argument("--output-root", type=Path, default=Path.home() / "data/BodenAI_humancoin")
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data/BodenAI_pipeline")
-    parser.add_argument("--ks3-tool", type=Path, default=Path.home() / ".config/ks3/ks3util")
-    parser.add_argument("--ks3-config", type=Path, default=Path.home() / ".config/ks3/config")
+    parser.add_argument(
+        "--ks3-tool", type=Path,
+        default=Path("/opt/ks3/ks3util-2.18")
+        if Path("/opt/ks3/ks3util-2.18").is_file()
+        else Path.home() / ".config/ks3/ks3util")
+    parser.add_argument(
+        "--ks3-config", type=Path,
+        default=Path("/opt/ks3/ks3util-config-team")
+        if Path("/opt/ks3/ks3util-config-team").is_file()
+        else Path.home() / ".config/ks3/config")
     _default_python = (
         "/opt/ego/bin/python" if Path("/opt/ego/bin/python").is_file()
         else str(Path.home() / "anaconda3/envs/ego/bin/python")
