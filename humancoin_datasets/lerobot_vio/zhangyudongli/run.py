@@ -17,7 +17,7 @@ def plan_zhangyudongli(session, input_mode="rectified", zupt=False):
 
 
 def main(argv=None):
-    return run_vio(argv, planner=plan_zhangyudongli, description=__doc__, default_init="dynamic")
+    return run_vio(argv, planner=plan_zhangyudongli, description=__doc__, default_init="dynamic-then-static")
 
 
 if __name__ == "__main__":
