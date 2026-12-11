@@ -14,8 +14,23 @@ OpenCV axes, ``cv2.fisheye.stereoRectify`` gives ``R1``/``R2``, and
 ``observation.images.head_left_rectified`` and
 ``observation.images.head_right_rectified``.
 
-Hand points use head pose as ``T_W_I`` and left RGB ``T_I_C``, then left-multiply
-``R1``. Inactive hands are zeros. IMU keeps its own clock.
+Hand points come from ``derived_v1/hand_tracking_21kp_v1.csv``. The top-level
+``hand_tracking_21kp.csv`` maps OpenXR joints off by one: its finger ``MCP``
+is the metacarpal base about 2 cm from the wrist and the real tip is dropped.
+The v1 table takes OpenXR joints 7-10 per finger (MCP..TIP), as MediaPipe
+expects. They use head pose as ``T_W_I`` and left RGB ``T_I_C``, then
+left-multiply ``R1``. Inactive hands are zeros. IMU keeps its own clock.
+
+With ``--face-weights``, faces are blurred in each rectified frame before its
+only encode, using the detector and parameters of ``video_privacy_blur.base``;
+each video feature records them under ``info.privacy_blur``.
+
+``audio.m4a`` is decoded to PCM16 and stored as
+``audios/chunk-000/observation.headband_microphone/episode_000000.wav`` with
+an index parquet of fixed one-frame chunks (``sample_rate / top fps``
+samples). ``derived/audio_timing.json`` gives the first sample's boottime and
+the valid sample count; trailing AAC padding is dropped. An episode without
+``audio.m4a`` has no audio feature.
 
 Example:
   python format_convert/wuxihuazhi/convert_wuxihuazhi.py \\
@@ -35,6 +50,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import wave
 
 import cv2
 import numpy as np
@@ -61,6 +77,7 @@ HAND_POINTS = {
     "left": "observation.raw_hand_left_points",
     "right": "observation.raw_hand_right_points",
 }
+HAND_TABLE = "derived_v1/hand_tracking_21kp_v1.csv"
 SOURCE_JOINTS = (
     "WRIST",
     "THUMB_CMC", "THUMB_MCP", "THUMB_IP", "THUMB_TIP",
@@ -74,6 +91,8 @@ POINT_NAMES = [f"{joint}_{axis}" for joint in HAND_LANDMARK_NAMES for axis in ("
 IMU_NAMES = ["ax", "ay", "az", "gx", "gy", "gz"]
 EYE_WIDTH = 1920
 EYE_HEIGHT = 1200
+AUDIO_KEY = "observation.headband_microphone"
+AUDIO_PATH = "audios/chunk-{episode_chunk:03d}/{audio_key}/episode_{episode_index:06d}.wav"
 # p_supplier = SUPPLIER_FROM_OPENCV @ p_opencv  (x_cv = y_s, y_cv = -x_s, z shared)
 SUPPLIER_FROM_OPENCV = np.array(
     [[0.0, -1.0, 0.0],
@@ -369,7 +388,100 @@ def load_imu(source):
     return times.astype(np.float64), values.astype(np.float32), rate
 
 
-def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg):
+def load_audio(source, boot0, fps, ffmpeg):
+    """Decode ``audio.m4a`` to int16 ``(samples, channels)`` aligned to the dataset clock.
+
+    Returns ``None`` when the episode has no audio.
+    """
+    if not (source / "audio.m4a").is_file():
+        return None
+    timing = json.loads((source / "derived/audio_timing.json").read_text(encoding="utf-8"))
+    rate, channels = int(timing["sample_rate"]), int(timing["channels"])
+    valid = int(timing["valid_samples"])
+    if rate <= 0 or channels <= 0 or valid <= 0:
+        raise ValueError(f"Invalid audio timing: {timing}")
+    result = subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(source / "audio.m4a"), "-f", "s16le",
+         "-acodec", "pcm_s16le", "-ac", str(channels), "-ar", str(rate), "-"],
+        capture_output=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"Audio decode failed: {result.stderr.decode(errors='replace')}")
+    samples = np.frombuffer(result.stdout, dtype="<i2").reshape(-1, channels)
+    if len(samples) < valid:
+        raise ValueError(f"Decoded {len(samples)} audio samples, audio_timing.json has {valid} valid")
+    samples = samples[:valid]
+    chunk = int(round(rate / fps))
+    starts = np.arange(0, valid, chunk, dtype=np.int64)
+    counts = np.minimum(chunk, valid - starts)
+    origin = (int(timing["first_sample_boottime_ns"]) - int(boot0)) / 1e9
+    return dict(samples=samples, rate=rate, channels=channels, chunk=chunk,
+                timestamps=origin + starts / rate, counts=counts, origin_s=origin,
+                clock_source=timing.get("clock_source"), processing_mode=timing.get("processing_mode"))
+
+
+def write_audio(root, audio):
+    """WAV plus the per-chunk index parquet in the HumanCOIN audio layout."""
+    wav_path = root / AUDIO_PATH.format(episode_chunk=0, audio_key=AUDIO_KEY, episode_index=0)
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(wav_path), "wb") as handle:
+        handle.setnchannels(audio["channels"])
+        handle.setsampwidth(2)
+        handle.setframerate(audio["rate"])
+        handle.writeframes(np.ascontiguousarray(audio["samples"]).tobytes())
+    count = len(audio["counts"])
+    pq.write_table(pa.table({
+        "timestamp": pa.array(audio["timestamps"], type=pa.float64()),
+        "episode_index": pa.array(np.zeros(count, dtype=np.int64)),
+        "num_samples": pa.array(audio["counts"], type=pa.int64()),
+    }), root / "data/chunk-000/episode_000000" / (AUDIO_KEY + ".parquet"))
+    values = audio["samples"].astype(np.float32) / 32768.0
+    stats = dict(min=values.min(0).tolist(), max=values.max(0).tolist(),
+                 mean=values.mean(0).tolist(), std=values.std(0).tolist(), count=[len(values)])
+    shape = [audio["chunk"]] if audio["channels"] == 1 else [audio["chunk"], audio["channels"]]
+    names = ["samples"] if audio["channels"] == 1 else ["samples", "channels"]
+    feature = dict(
+        dtype="audio", shape=shape, names=names, sample_rate=audio["rate"],
+        channels=audio["channels"], chunk_samples=audio["chunk"], sample_format="pcm_s16le",
+        source_feature="audio.m4a", timing_source="derived/audio_timing.json",
+        note=(f"first sample at boottime of audio_timing.first_sample_boottime_ns "
+              f"({audio['origin_s']:+.6f} s on the dataset clock); supplier clock_source "
+              f"{audio['clock_source']}, {audio['processing_mode']} AAC; hardware sync unverified"))
+    return feature, stats
+
+
+def privacy_config(face_weights, device="auto", threads=4):
+    """Same detector and blur parameters as ``video_privacy_blur.base``."""
+    from humancoin_datasets.video_privacy_blur.batch import sha256
+    weights = Path(face_weights).expanduser().resolve(strict=True)
+    return dict(face_weights=str(weights), weights_sha256=sha256(weights), device=device,
+                threads=threads, conf=0.35, imgsz=960, scale=1.35, blur_strength=1.0,
+                method="gaussian", nms_iou=0.5)
+
+
+def face_blurrer(config):
+    """Return ``blur(frame) -> boxes`` that blurs detected faces in place."""
+    import torch
+    from humancoin_datasets.video_privacy_blur.blur_ops import gaussian_inplace
+    from humancoin_datasets.video_privacy_blur.detectors import FaceDetectorYOLO
+    from humancoin_datasets.video_privacy_blur.utils import choose_device, expand_box, nms_merge
+
+    torch.set_num_threads(config["threads"])
+    detector = FaceDetectorYOLO(config["face_weights"], choose_device(config["device"]),
+                                config["conf"], config["imgsz"])
+
+    def blur(frame):
+        height, width = frame.shape[:2]
+        boxes = nms_merge(detector(frame), iou_thresh=config["nms_iou"])
+        for box in boxes:
+            gaussian_inplace(frame, *expand_box(*box, config["scale"], width, height),
+                             config["blur_strength"])
+        return len(boxes)
+
+    return blur
+
+
+def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg, blur=None):
+    """Return face boxes blurred per eye (zeros without ``blur``)."""
     capture = cv2.VideoCapture(str(source_video))
     if not capture.isOpened():
         raise ValueError(f"Cannot open video: {source_video}")
@@ -390,6 +502,7 @@ def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg):
             processes[eye] = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stderr=logs[eye].open("wb"))
         frames = 0
+        boxes = {eye: 0 for eye in targets}
         while True:
             ok, frame = capture.read()
             if not ok:
@@ -401,6 +514,8 @@ def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg):
                 rectified = cv2.remap(
                     image, maps[eye][0], maps[eye][1], cv2.INTER_LINEAR,
                     borderMode=cv2.BORDER_CONSTANT)
+                if blur is not None:
+                    boxes[eye] += blur(rectified)
                 processes[eye].stdin.write(rectified.tobytes())
             frames += 1
             if frames == 1 or frames % 300 == 0:
@@ -413,6 +528,7 @@ def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg):
             logs[eye].unlink(missing_ok=True)
         if frames != count:
             raise ValueError(f"Video frame count {frames} differs from data {count}")
+        return boxes
     except BaseException:
         for process in processes.values():
             process.kill()
@@ -422,7 +538,7 @@ def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg):
         capture.release()
 
 
-def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
+def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
     source, output = Path(source).resolve(), Path(output).resolve()
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
@@ -445,10 +561,11 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
     head_pose, relative_head = load_head_pose(source, count, boot)
     cameras = load_camera_params(source)
     geometry = rectify_geometry(cameras)
-    hand_rows = read_csv_rows(source / "hand_tracking_21kp.csv")
+    hand_rows = read_csv_rows(source / HAND_TABLE)
     hands, active_counts = transform_hands(
         hand_rows, count, boot, head_pose, cameras, geometry["R1"])
     imu_times, imu_values, imu_rate = load_imu(source)
+    audio = load_audio(source, boot[0], top_fps, ffmpeg)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(tempfile.mkdtemp(prefix="." + output.name + "-", dir=output.parent))
@@ -461,8 +578,9 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
                 episode_chunk=0, episode_index=0, video_key=key)
             for eye, key in CAMERAS.items()
         }
-        write_rectified_videos(
-            source / "rgb.mp4", targets, geometry["maps"], count, measured_fps, ffmpeg)
+        blur = face_blurrer(privacy) if privacy is not None else None
+        face_boxes = write_rectified_videos(
+            source / "rgb.mp4", targets, geometry["maps"], count, measured_fps, ffmpeg, blur)
         for eye, key in CAMERAS.items():
             probed = video_description(targets[eye], ffprobe)
             if (probed["frames"] != count or probed["width"] != EYE_WIDTH
@@ -483,6 +601,12 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
                       "rectified_cy": float(projection[1, 2]),
                       "note": ("OpenCV R1/R2 with centered virtual P; supplier distortion "
                                "order and T_I_C remain unverified")})
+            if privacy is not None:
+                features[key]["info"]["privacy_blur"] = dict(
+                    {name: privacy[name] for name in (
+                        "method", "conf", "imgsz", "scale", "blur_strength", "nms_iou",
+                        "weights_sha256")},
+                    detector=Path(privacy["face_weights"]).name, face_boxes=face_boxes[eye])
             pq.write_table(pa.table({"timestamp": pa.array(timestamps),
                                      "episode_index": pa.array(np.zeros(count, dtype=np.int64))}),
                            data / (key + ".parquet"))
@@ -492,7 +616,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             numeric.append((HAND_POINTS[side], hands[side].reshape(count, 63), POINT_NAMES, dict(
                 coordinate_frame="rectified_left_camera", unit="meters",
                 point_order=HAND_LANDMARK_NAMES, producer="wuxihuazhi",
-                source_feature="hand_tracking_21kp.csv",
+                source_feature=HAND_TABLE,
                 image_feature=CAMERAS["left"],
                 coordinate_policy=(
                     "p_I = R_WI^T (p_W - t_WI); p_C = R_IC^T (p_I - t_IC); "
@@ -524,6 +648,8 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             sample_order="ax,ay,az,gx,gy,gz", unit="m/s^2 and rad/s",
             producer="wuxihuazhi", source_feature="accel.csv+gyro.csv")
         stats[MOTION_FEATURES["imu"]] = stats_of(imu_values, len(imu_times))
+        if audio is not None:
+            features[AUDIO_KEY], stats[AUDIO_KEY] = write_audio(stage, audio)
 
         index = dict(timestamp=pa.array(timestamps),
                      episode_index=pa.array(np.zeros(count, dtype=np.int64)),
@@ -534,7 +660,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
             top_fps, {**features, **layout.DEFAULT_FEATURES},
             master_feature=CAMERAS["left"], robot_type="ego")
         converted.update(total_episodes=1, total_frames=count, total_tasks=1, total_videos=2,
-                         splits={"train": "0:1"}, codebase_version="v2.1")
+                         splits={"train": "0:1"}, codebase_version="v2.1", audio_path=AUDIO_PATH)
         write_json(stage / "meta/info.json", converted)
         (stage / "meta/episodes.jsonl").write_text(
             json.dumps(dict(episode_index=0, tasks=[""], length=count), ensure_ascii=False) + "\n",
@@ -628,6 +754,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
                 supplier_title=display.get("title"),
                 active_hand_frames=active_counts,
                 imu_samples=len(imu_times),
+                audio_samples=None if audio is None else len(audio["samples"]),
                 note=("Kannala-Brandt undistortion and stereo rectification with centered "
                       "virtual P; supplier calib/undistort remain unverified"))))
         stage.rename(output)
@@ -638,7 +765,9 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg"):
         output=str(output), frames=count, measured_fps=measured_fps, top_fps=top_fps,
         baseline_m=geometry["baseline_m"],
         active_hand_frames=active_counts, imu_samples=len(imu_times),
-        meta_status=meta.get("status"), features=len(features))
+        audio_samples=None if audio is None else len(audio["samples"]),
+        meta_status=meta.get("status"), features=len(features),
+        face_boxes=face_boxes if privacy is not None else None)
 
 
 def main(argv=None):
@@ -647,10 +776,19 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--ffprobe", default="ffprobe")
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--face-weights", type=Path,
+                        help="Blur faces in both rectified views before they are encoded")
+    parser.add_argument("--blur-device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--blur-threads", type=int, default=4)
     args = parser.parse_args(argv)
+    if args.blur_threads < 1:
+        parser.error("blur-threads must be positive")
     source = args.source.expanduser().resolve()
     output = args.output_dir.expanduser().resolve()
-    print(json.dumps(convert(source, output, args.ffprobe, args.ffmpeg), ensure_ascii=False), flush=True)
+    privacy = (privacy_config(args.face_weights, args.blur_device, args.blur_threads)
+               if args.face_weights is not None else None)
+    print(json.dumps(convert(source, output, args.ffprobe, args.ffmpeg, privacy),
+                     ensure_ascii=False), flush=True)
 
 
 if __name__ == "__main__":

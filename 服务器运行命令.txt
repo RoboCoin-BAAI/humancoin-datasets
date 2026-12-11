@@ -194,3 +194,20 @@ bash scripts/qiyuxiyin/run_background.sh \
   --start-batch 1 --end-batch 6 --workers 4 --sample-fps 1 --delete-local --retry-once \
   --ffprobe /opt/ego/bin/ffprobe \
   --ffmpeg /opt/ego/bin/ffmpeg
+wuxihuazhi
+# 单批 pipeline：download(只下转化用到的文件)→convert(去畸变+立体矫正+人脸打码，一次编码)→load→annotate→upload。需要 DASHSCOPE_*
+# batch_csv 需已在 ks3://.../wuxihuazhi/batch_csv/（或加 --prepare-batches）
+/opt/ego/bin/python -u scripts/wuxihuazhi/pipeline.py \
+  --batch-id 1 \
+  --workers 2 \
+  --sample-fps 1 \
+  --blur-device cuda \
+  --retry-once \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg
+
+# 后台按批运行（1–131 批）
+bash scripts/wuxihuazhi/run_background.sh \
+  --start-batch 1 --end-batch 131 --workers 4 --sample-fps 1 --blur-device cuda --delete-local --retry-once \
+  --ffprobe /opt/ego/bin/ffprobe \
+  --ffmpeg /opt/ego/bin/ffmpeg

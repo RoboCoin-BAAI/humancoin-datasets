@@ -216,6 +216,97 @@ rerun "$HOME/data/qiyuxiyin_vio/recording_primary_box-20260916-d6e1_20261008_155
 # 修正 calibrations/cameras.json 的 imu 块（按设备写入拟合的 R_cam_imu/时间差，供应商原值保留在 imu.supplier）。pipeline convert 后会自动执行；可重复运行
 python scripts/qiyuxiyin/cam_imu.py --root "$HOME/data/qiyuxiyin_humancoin/batch_0000001"
 
+# 按当前格式（参考麦擎）重写已转换数据的 calibrations/cameras.json 和 dataset_manifest.json：
+# 顶层 T_left_right/T_right_left（米）、Brown 去畸变、供应商立体矫正 R1/R2/P1/P2/Q；manifest 带 videos/intrinsics/extrinsics。
+# 保留 cam_imu.py 拟合的 imu 块。新转换会自动写入；可重复运行。--upload 把有变化的两个文件同步到已上传的 KS3 目录
+python scripts/qiyuxiyin/backfill_calibrations.py --batch-id 1 --upload \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+# 把已转换数据 meta/info.json 的 robot_type 改为 ego。--upload 同时改已上传到 KS3 的 info.json；流水线还在跑时加 --skip-local，只改 KS3。可重复运行
+python scripts/qiyuxiyin/backfill_robot_type.py --batch-id 1 --upload \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
 # 把 vio.py 的轨迹发布为 observation.relative_head_pose(+_status)；质量不合格默认跳过（--include-failed 强制写入并标记 failed）
 python scripts/qiyuxiyin/publish_vio.py \
   --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-d6e1_20261008_155845_01__master-000__episode_000001"
+
+# 头部 VIO（Basalt，对比 OpenVINS；输出 ~/data/qiyuxiyin_basalt/<episode>/，格式同 vio.py，可直接 preview_vio_rrd.py --vio-dir）
+# basalt 编译（已去掉 realsense2）：cd ~/Documents/basalt && cmake --preset release -DCMAKE_DISABLE_FIND_PACKAGE_realsense2=ON "-DCMAKE_CXX_FLAGS=-Wno-error=unused-variable -Wno-error=unused-but-set-variable" && cmake --build build/release -j16 --target basalt_vio
+python scripts/qiyuxiyin/basalt_vio.py --workers 2 \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-d6e1_20261007_211321_01__master-000__episode_000001"
+
+# 批量 + 发布到 data/chunk-000/episode_000000/observation.relative_head_pose(+_status).parquet（source=Basalt；质量不合格跳过）
+nohup python -u scripts/qiyuxiyin/basalt_vio.py --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001" \
+  --workers 6 --threads 4 --publish > "$HOME/logs/qiyuxiyin/basalt_batch_0000001.log" 2>&1 &
+
+# 只发布已跑完的 Basalt 结果
+python scripts/qiyuxiyin/publish_vio.py --vio-root "$HOME/data/qiyuxiyin_basalt" \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001"
+python scripts/qiyuxiyin/preview_vio_rrd.py \
+  --episode "$HOME/data/qiyuxiyin_humancoin/batch_0000001/recording_primary_box-20260916-d6e1_20261007_211321_01__master-000__episode_000001" \
+  --vio-dir "$HOME/data/qiyuxiyin_basalt/recording_primary_box-20260916-d6e1_20261007_211321_01__master-000__episode_000001"
+
+wuxihuazhi
+
+# 生成清单。每一行是一个 cloud-packages/{task}/{artifact}/episode_XXXXXX/，本地目录 {task}_{episode}；输出目录必须是空的
+python -m humancoin_datasets.download_data.wuxihuazhi.inventory \
+  --output-dir "$HOME/data/wuxihuazhi/batches" \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+# 将整理好的csv，上传回对应ks3的路径下，会自动创建ks3路径下batch_csv文件夹
+python -m humancoin_datasets.upload_data.base.upload_batches \
+  --csv-dir "$HOME/data/wuxihuazhi/batches" \
+  --destination ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/wuxihuazhi/ \
+  --ks3-tool "$HOME/Documents/ks3_internal/ks3util-2.18" \
+  --ks3-config "$HOME/Documents/ks3_internal/ks3util-config-pwm"
+
+# 转化（去畸变 + 立体矫正）
+python third_party/Multi-Frequency-LeRobot/format_convert/wuxihuazhi/convert_wuxihuazhi.py \
+  --source "$HOME/data/wuxihuazhi/probe/143424_episode_000001" \
+  --output-dir "$HOME/data/wuxihuazhi_humancoin/probe/143424_episode_000001"
+
+# 头部轨迹 + 手部点 rrd 预览
+python scripts/wuxihuazhi/preview_rrd.py \
+  --episode "$HOME/data/wuxihuazhi_humancoin/probe/143424_episode_000001"
+rerun "$HOME/data/wuxihuazhi_humancoin/probe/143424_episode_000001/preview.rrd"
+
+# 人脸打码（需 ego 环境，里面有 ultralytics）。--root 是 batch_XXXXXXX 的上一级，episode 目录为 {task}_episode_XXXXXX
+# 校验帧数/分辨率/帧率一致后原地替换左右目 episode_000000.mp4，不留备份；状态目录不要放进数据目录，重跑会跳过已完成的视频
+# GPU
+conda activate ego
+python -m humancoin_datasets.video_privacy_blur.wuxihuazhi_inplace \
+  --root "$HOME/data/wuxihuazhi_humancoin" \
+  --start 1 --end 1 \
+  --state-dir "$HOME/data/wuxihuazhi_privacy_blur_state" \
+  --device cuda --gpus 0 \
+  --threads 4
+
+# CPU（--workers 为并发视频数）
+python -m humancoin_datasets.video_privacy_blur.wuxihuazhi_inplace \
+  --root "$HOME/data/wuxihuazhi_humancoin" \
+  --start 1 --end 1 \
+  --state-dir "$HOME/data/wuxihuazhi_privacy_blur_state" \
+  --device cpu --workers 2 \
+  --threads 8
+
+# 转化时直接打码（流水线默认就是这样，一次编码；单独打码只用于补打已转化的数据）
+python third_party/Multi-Frequency-LeRobot/format_convert/wuxihuazhi/convert_wuxihuazhi.py \
+  --source "$HOME/data/wuxihuazhi/probe/143424_episode_000001" \
+  --output-dir "$HOME/data/wuxihuazhi_humancoin/probe/143424_episode_000001" \
+  --face-weights conf/models/yolov8n-face.pt --blur-device cuda
+
+# 单批流水线（ego 环境）：download→convert(含打码)→load→annotate→upload。需要 DASHSCOPE_*
+# 只下载转化用到的 12 个文件；上传核验后删除本地。先要把 batch_csv 传到 KS3（或加 --prepare-batches）
+python -u scripts/wuxihuazhi/pipeline.py \
+  --batch-id 1 \
+  --workers 2 \
+  --sample-fps 1 \
+  --blur-device cuda \
+  --retry-once
+
+# 后台按批运行（1–131 批）。本机用 PYTHON 指定 ego 环境
+PYTHON="$HOME/miniconda3/envs/ego/bin/python" bash scripts/wuxihuazhi/run_background.sh \
+  --start-batch 1 --end-batch 131 --workers 4 --sample-fps 1 --blur-device cuda --delete-local --retry-once

@@ -13,8 +13,11 @@ fisheye: remapping with them pulls the lens circle into the picture and bends
 edges that were already usable, so the pixels are not undistorted or
 stereo-rectified. A declared 180 degree turn is still applied. Repeated
 exposures are dropped so the published timestamps stay on the camera clock
-and keep increasing. The top-level ``fps`` is 30 when the measured camera
-rate is within 1 fps of 30. Camera features and the table ``timestamp`` keep
+and keep increasing. The top-level ``fps`` is the measured camera rate,
+which must lie in [27.5, 31), rounded half up. An episode outside that band
+is not converted: ``{output-dir}/.skipped/{name}.json`` records it and the
+other episodes of the unit continue; a unit fails only when every episode
+is skipped. Camera features and the table ``timestamp`` keep
 the measured clock.
 
 The head IMU is an ICM42688. A full ``source-meta.json`` records the capture
@@ -23,7 +26,11 @@ the Nori layout is documented, so it uses the same default. Counts are scaled
 with the datasheet sensitivity (8192 LSB/g and 32.8 LSB per deg/s), then the
 median acceleration must sit near one gravity. Any other device string is
 rejected. The supplier calibration is copied onto the published cameras
-without being applied to the pixels. ``calibrations/source_geometry.json`` is
+without being applied to the pixels. ``calibrations/cameras.json`` follows the
+maiqingzhineng stereo layout (``T_left_right`` with ``p_left = T_left_right @
+p_right``, meters) and adds the Brown distortion per camera, ``T_right_left``
+and the rectification R1/R2/P1/P2/Q. ``calibrations/dataset_manifest.json``
+lists the videos, intrinsics and extrinsics as the shared L1 tools read them. ``calibrations/source_geometry.json`` is
 not written: the cam-IMU record is rotation and time shift only.
 
 Example:
@@ -66,7 +73,9 @@ CAMERAS = {
     "right": image_feature("head_right_rectified"),
 }
 SOURCE_VIDEO = {"left": "observation.images.left", "right": "observation.images.right"}
+SKIPPED_DIR = ".skipped"
 IMU_NAMES = ["ax", "ay", "az", "gx", "gy", "gz"]
+ROBOT_TYPE = "ego"
 ACCEL_LSB_PER_G = 8192.0
 GYRO_LSB_PER_DPS = 32.8
 GRAVITY_M_S2 = 9.80665
@@ -96,12 +105,20 @@ def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+class RateOutOfRange(ValueError):
+    """The measured camera rate is outside the accepted band; the episode is skipped."""
+
+
 def nominal_fps(value):
-    """Qiyuxiyin clips are 30 fps recordings. The top-level field is that nominal rate."""
+    """Qiyuxiyin clips are 30 fps recordings; dropped frames pull some to 27.5-30.
+
+    The top-level field is the measured rate in [27.5, 31) rounded half up.
+    Conversions made before this rule recorded [29, 29.5) as 30.
+    """
     fps = float(value)
-    if not math.isfinite(fps) or abs(fps - 30) >= 1:
-        raise ValueError(f"Expected a measured rate near 30 fps, got {value}")
-    return 30
+    if math.isfinite(fps) and 27.5 <= fps < 31:
+        return math.floor(fps + 0.5)
+    raise RateOutOfRange(f"Expected a measured rate near 30 fps, got {value}")
 
 
 def flat_column(table, name, dtype):
@@ -123,7 +140,11 @@ def flat_column(table, name, dtype):
 
 
 def kept_capture_times(camera_us, duplicate):
-    """Drop repeated exposures and return indices, relative seconds, rate, and origin."""
+    """Drop repeated exposures and return indices, relative seconds, rate, and origin.
+
+    An episode cut from a longer recording can open on a repeat of an exposure
+    outside the episode, so leading repeats are dropped without a comparison.
+    """
     camera_us = np.asarray(camera_us, dtype=np.int64)
     duplicate = np.asarray(duplicate, dtype=bool)
     if camera_us.ndim != 1 or duplicate.shape != camera_us.shape or len(camera_us) < 2:
@@ -131,7 +152,9 @@ def kept_capture_times(camera_us, duplicate):
     keep = []
     for index, repeated in enumerate(duplicate):
         if repeated:
-            if index == 0 or int(camera_us[index]) != int(camera_us[index - 1]):
+            if not keep:
+                continue
+            if int(camera_us[index]) != int(camera_us[index - 1]):
                 raise ValueError("Repeated exposure does not copy the previous capture time")
             continue
         keep.append(index)
@@ -538,12 +561,107 @@ def delivered_camera(side, calibration, rotation):
         width=width, height=height,
         distortion_coeffs=_distortion(camera, side).tolist(),
         undistorted=False, rectified=False)
-    if side == "right":
-        baseline_mm = float(calibration["stereo_extrinsics"]["baseline_mm"])
-        if not math.isfinite(baseline_mm) or baseline_mm <= 0:
-            raise ValueError("Stereo baseline is not a positive millimeter length")
-        record["baseline_m"] = baseline_mm / 1000.0
     return record
+
+
+def _rigid(rotation, translation):
+    transform = np.eye(4)
+    transform[:3, :3] = rotation
+    transform[:3, 3] = translation
+    return transform
+
+
+def _supplier_matrix(block, name, shape):
+    matrix = np.asarray(block[name], dtype=np.float64)
+    if matrix.shape != shape or not np.isfinite(matrix).all():
+        raise ValueError(f"Supplier {name} is not a finite {shape} matrix")
+    return matrix
+
+
+def delivered_stereo(calibration, rotation):
+    """Supplier stereo extrinsics and rectification in the delivered pixel frame, meters.
+
+    Supplier ``T``, ``P2`` and ``Q`` are millimeters. A 180 degree turn rotates
+    each camera about its optical axis and flips the pixel grid, so the
+    rotations, translations and projections are expressed in the turned frames.
+    """
+    stereo, rect = calibration["stereo_extrinsics"], calibration["rectification"]
+    rotation_rl = _supplier_matrix(stereo, "R", (3, 3))
+    translation_rl = _supplier_matrix(stereo, "T", (3,)) / 1000.0
+    r1, r2 = (_supplier_matrix(rect, name, (3, 3)) for name in ("R1", "R2"))
+    p1, p2 = (_supplier_matrix(rect, name, (3, 4)) for name in ("P1", "P2"))
+    q = _supplier_matrix(rect, "Q", (4, 4))
+    p1[:, 3] /= 1000.0
+    p2[:, 3] /= 1000.0
+    q[3, 2:] *= 1000.0
+    width, height = source_frame_size(calibration)
+    if rotation == 180:
+        turn = np.diag([-1.0, -1.0, 1.0])
+        pixels = np.array([[-1.0, 0, width - 1], [0, -1.0, height - 1], [0, 0, 1.0]])
+        rotation_rl, translation_rl = turn @ rotation_rl @ turn, turn @ translation_rl
+        r1, r2 = turn @ r1 @ turn, turn @ r2 @ turn
+        turn4 = np.diag([-1.0, -1.0, 1.0, 1.0])
+        p1, p2 = pixels @ p1 @ turn4, pixels @ p2 @ turn4
+        disparity = np.array([[-1.0, 0, 0, width - 1], [0, -1.0, 0, height - 1], [0, 0, -1.0, 0], [0, 0, 0, 1.0]])
+        q = turn4 @ q @ disparity
+    baseline = float(np.linalg.norm(translation_rl))
+    if not math.isfinite(baseline) or baseline <= 0:
+        raise ValueError("Stereo baseline is not a positive length")
+    right_left = _rigid(rotation_rl, translation_rl)
+    return dict(
+        T_left_right=np.linalg.inv(right_left).tolist(), T_right_left=right_left.tolist(),
+        baseline_m=baseline,
+        rectification=dict(
+            applied=False, image_size=[width, height], translation_unit="meters",
+            R1=r1.tolist(), R2=r2.tolist(), P1=p1.tolist(), P2=p2.tolist(), Q=q.tolist(),
+            note="cv2.initUndistortRectifyMap(K, distortion_coeffs, R1/R2, P1/P2, image_size) "
+                 "for left/right; the delivered pixels are not rectified"),
+        supplier_quality=dict(
+            reprojection_error_px=stereo.get("reprojection_error"),
+            epipolar_y_median_px=stereo.get("epipolar_y_median_px"),
+            epipolar_y_p90_px=stereo.get("epipolar_y_p90_px")))
+
+
+def cameras_document(calibration, rotation, imu):
+    """``calibrations/cameras.json`` in the maiqingzhineng stereo layout, keeping the Brown model."""
+    stereo = delivered_stereo(calibration, rotation)
+    return dict(
+        schema="qiyuxiyin/lerobot-stereo-cameras", schema_version=1,
+        primary_camera="left", coordinate_reference="left_camera",
+        extrinsic_convention="p_left = T_left_right @ p_right; p_right = T_right_left @ p_left",
+        translation_unit="meter",
+        camera_video_keys=dict(CAMERAS),
+        cameras={side: delivered_camera(side, calibration, rotation) for side in ("left", "right")},
+        T_left_right=stereo["T_left_right"], T_right_left=stereo["T_right_left"],
+        baseline_m=stereo["baseline_m"],
+        rectification=stereo["rectification"], supplier_quality=stereo["supplier_quality"],
+        intrinsics_provenance="supplier source-stereo_calibration.json left/right intrinsics, Brown-Conrady; "
+                              "the delivered pixels are neither undistorted nor rectified",
+        image_rotation_deg=rotation, eyes_swapped=False, geometry="none", imu=imu)
+
+
+def video_entry(key, fps, width, height, frame_count, codec):
+    """Manifest video record. The path is relative to the dataset root."""
+    return dict(path=layout.DEFAULT_VIDEO_PATH.format(episode_chunk=0, episode_index=0, video_key=key),
+                fps=float(fps), width=int(width), height=int(height),
+                frame_count=int(frame_count), codec=codec)
+
+
+def manifest_document(name, cameras, videos, source_episode):
+    """``calibrations/dataset_manifest.json``; ``source_episode`` is the unpacked supplier episode."""
+    intrinsics = {}
+    for side in ("left", "right"):
+        camera = cameras["cameras"][side]
+        intrinsics[side] = {key: camera[key] for key in (
+            "fx", "fy", "cx", "cy", "width", "height", "model", "coefficient_order", "distortion_coeffs")}
+    return dict(
+        dataset_name=name, sequence_name="episode_000000", reference_camera="left",
+        videos=videos, intrinsics=intrinsics,
+        extrinsics=dict(T_left_right=cameras["T_left_right"], T_right_left=cameras["T_right_left"],
+                        convention=cameras["extrinsic_convention"], baseline_m=cameras["baseline_m"]),
+        camera_features=dict(CAMERAS), stereo_pair=["head_left_rectified", "head_right_rectified"],
+        frame_policy="source_order", synchronization_checked=False,
+        eyes_swapped=False, geometry="none", source_episode=str(source_episode))
 
 
 def load_episode(dataset, info, episode_index):
@@ -584,6 +702,7 @@ def convert_episode(dataset, info, calibration, source_meta, episode_index, outp
     if not calibration.get("quality_pass"):
         raise ValueError("Stereo calibration did not pass the supplier quality check")
     recording = load_episode(dataset, info, episode_index)
+    nominal_fps(recording["rate"])
     rotation = agreed_rotation(calibration, source_meta)
     if rotation not in (0, 180):
         raise ValueError(f"Image rotation must be 0 or 180 degrees: {rotation}")
@@ -601,7 +720,7 @@ def convert_episode(dataset, info, calibration, source_meta, episode_index, outp
     try:
         data = stage / "data/chunk-000/episode_000000"
         data.mkdir(parents=True)
-        features, stats = {}, {}
+        features, stats, video_records = {}, {}, {}
         for side, key in CAMERAS.items():
             target = stage / layout.DEFAULT_VIDEO_PATH.format(episode_chunk=0, episode_index=0, video_key=key)
             encode_checked(recording["videos"][side], recording["keep"], target, count,
@@ -616,6 +735,7 @@ def convert_episode(dataset, info, calibration, source_meta, episode_index, outp
                 info={"video.codec": probed["codec"], "video.pix_fmt": probed["pix_fmt"],
                       "undistorted": False, "rectified": False, "delivered_views": 2,
                       "camera_model": "brown_conrady", "distortion_model": "brown_conrady"})
+            video_records[side] = video_entry(key, rate, probed["width"], probed["height"], count, probed["codec"])
             pq.write_table(pa.table({"timestamp": pa.array(timestamps),
                                      "episode_index": pa.array(np.zeros(count, dtype=np.int64))}),
                            data / (key + ".parquet"))
@@ -649,7 +769,7 @@ def convert_episode(dataset, info, calibration, source_meta, episode_index, outp
         pq.write_table(pa.table(index), data / "master_index.parquet")
         converted = layout.create_empty_dataset_info(
             nominal_fps(rate), {**features, **layout.DEFAULT_FEATURES},
-            master_feature=CAMERAS["left"], robot_type="egocentric_stereo_imu")
+            master_feature=CAMERAS["left"], robot_type=ROBOT_TYPE)
         converted.update(total_episodes=1, total_frames=count, total_tasks=1, total_videos=2,
                          splits={"train": "0:1"}, codebase_version="v2.1")
         write_json(stage / "meta/info.json", converted)
@@ -661,25 +781,16 @@ def convert_episode(dataset, info, calibration, source_meta, episode_index, outp
         (stage / "meta/episodes_stats.jsonl").write_text(
             json.dumps(dict(episode_index=0, stats=jsonable(stats)), allow_nan=False) + "\n",
             encoding="utf-8")
-        stored = {side: delivered_camera(side, calibration, rotation) for side in ("left", "right")}
         cam_imu = calibration.get("cam_imu") or {}
-        write_json(stage / "calibrations/cameras.json", dict(
-            cameras=stored, image_rotation_deg=rotation, eyes_swapped=False,
-            geometry="none",
-            imu=dict(device=device, scale_source=scale_source,
-                     R_cam_imu=cam_imu.get("R_cam_imu"),
-                     timeshift_cam_imu_s=cam_imu.get("timeshift_cam_imu_s"),
-                     translation_estimated=False,
-                     quality_pass=cam_imu.get("quality_pass"))))
-        write_json(stage / "calibrations/dataset_manifest.json", dict(
-            dataset_name=output.name, sequence_name="episode_000000", reference_camera="left",
-            intrinsics={side: {name: stored[side][name] for name in ("fx", "fy", "cx", "cy")}
-                        for side in ("left", "right")},
-            extrinsics={"baseline_m": stored["right"]["baseline_m"]},
-            camera_features=dict(CAMERAS),
-            stereo_pair=["head_left_rectified", "head_right_rectified"],
-            frame_policy="source_order", eyes_swapped=False, geometry="none",
-            source_episode=str(dataset)))
+        cameras = cameras_document(calibration, rotation, imu=dict(
+            device=device, scale_source=scale_source,
+            R_cam_imu=cam_imu.get("R_cam_imu"),
+            timeshift_cam_imu_s=cam_imu.get("timeshift_cam_imu_s"),
+            translation_estimated=False,
+            quality_pass=cam_imu.get("quality_pass")))
+        write_json(stage / "calibrations/cameras.json", cameras)
+        write_json(stage / "calibrations/dataset_manifest.json",
+                   manifest_document(output.name, cameras, video_records, dataset))
         supplier_task = ""
         tasks_path = dataset / "meta/tasks.jsonl"
         if tasks_path.is_file():
@@ -716,12 +827,24 @@ def convert_unit(dataset, output_dir, ffmpeg, ffprobe):
     for episode_index in range(count):
         name = output_name(dataset.name, episode_index, count)
         output = Path(output_dir) / name
+        marker = Path(output_dir) / SKIPPED_DIR / (name + ".json")
         if (output / "meta/info.json").is_file():
             results.append(dict(output=str(output.resolve()), reused=True))
             continue
-        results.append(convert_episode(
-            dataset, info, calibration, source_meta, episode_index,
-            output, ffmpeg, ffprobe))
+        if marker.is_file():
+            results.append(read_json(marker))
+            continue
+        try:
+            results.append(convert_episode(
+                dataset, info, calibration, source_meta, episode_index,
+                output, ffmpeg, ffprobe))
+        except RateOutOfRange as error:
+            skipped = dict(output=str(output.resolve()), skipped="measured_fps_out_of_range",
+                           source_episode_index=episode_index, error=str(error))
+            write_json(marker, skipped)
+            results.append(skipped)
+    if all("skipped" in result for result in results):
+        raise ValueError(f"Every episode of {dataset.name} was skipped")
     return results
 
 

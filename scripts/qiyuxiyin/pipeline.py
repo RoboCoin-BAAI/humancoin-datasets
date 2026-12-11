@@ -3,13 +3,19 @@
 A batch CSV lists delivered unit directories (``dataset.tar.part-*``). Each unit
 is stored under the batch directory. Stages run in order for one unit:
 
-download, convert, load, quality, annotate, upload.
+download, convert, load, quality, annotate, vio, upload.
 
 ``quality`` is recorded as not configured. Convert unpacks the unit and writes
 one HumanCOIN directory per source episode (``{unit}`` or
 ``{unit}__episode_XXXXXX``), then replaces the supplier camera-IMU record in
 ``calibrations/cameras.json`` with the fitted per-device values (``cam_imu.py``). Annotation samples each left rectified video at
-one frame per second. Upload publishes every converted episode for that unit,
+one frame per second. ``vio`` runs Basalt (``basalt_vio.py``, work files in
+``--vio-root``) and publishes ``observation.relative_head_pose(+_status)`` into
+each episode that passes the L1 trajectory checks; a Basalt crash fails the
+unit. Upload publishes only the episodes that have both head-pose files; the
+others are listed under ``skipped_no_pose``, are not uploaded and do not appear
+in the final CSV. A unit without any such episode is recorded as ``skipped``
+and its local data is kept. Upload publishes those episodes for that unit,
 then removes the local raw unit and converted episode directories only after
 all episode uploads have been size-checked. When the batch finishes,
 successful episodes are written to ``final_batch_csv/batch_XXXXXXX.csv``.
@@ -48,10 +54,18 @@ from humancoin_datasets.upload_data.qiyuxiyin.run import (
     UPLOAD_EXCLUDE, plan as upload_plan, unit_id_from_dataset_name)
 from humancoin_datasets.annotation_tasks import sync_task
 
-STAGES = ("download", "convert", "load", "quality", "annotate", "upload")
+STAGES = ("download", "convert", "load", "quality", "annotate", "vio", "upload")
 LEFT_VIDEO = Path("videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4")
 ANNOTATION = Path("annotation/episode_000000_structured.json")
 CONVERT = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/qiyuxiyin/convert_qiyuxiyin.py"
+BASALT_VIO = Path(__file__).resolve().with_name("basalt_vio.py")
+SKIPPED_EPISODES = ".skipped"
+HEAD_POSE_FILES = ("observation.relative_head_pose.parquet", "observation.relative_head_pose_status.parquet")
+
+
+def has_head_pose(episode):
+    data = Path(episode) / "data/chunk-000/episode_000000"
+    return all((data / name).is_file() for name in HEAD_POSE_FILES)
 
 
 def now():
@@ -101,6 +115,17 @@ def episode_dirs(output_batch, unit_id):
     return found
 
 
+def skipped_markers(output_batch, unit_id):
+    """Converter records for this unit's episodes left out for an out-of-range camera rate."""
+    names = set(expected_episode_names(unit_id, 1))
+    markers = []
+    for path in sorted((Path(output_batch) / SKIPPED_EPISODES).glob(unit_id + "*.json")):
+        name = path.name[:-len(".json")]
+        if name in names or name.startswith(unit_id + "__episode_"):
+            markers.append(path)
+    return markers
+
+
 def source_episode_count(raw):
     info = raw / "dataset" / "meta" / "info.json"
     if not info.is_file():
@@ -125,11 +150,12 @@ def stage_complete(stage, raw, output_batch, unit_id):
         if count is None:
             return False
         names = expected_episode_names(unit_id, count)
-        return all((output_batch / name / "meta/info.json").is_file() for name in names)
+        skipped = {path.name[:-len(".json")] for path in skipped_markers(output_batch, unit_id)}
+        return all(name in skipped or (output_batch / name / "meta/info.json").is_file() for name in names)
     if stage == "annotate":
         episodes = episode_dirs(output_batch, unit_id)
         count = source_episode_count(raw)
-        if count is None or len(episodes) != count:
+        if count is None or len(episodes) != count - len(skipped_markers(output_batch, unit_id)):
             return False
         return all((episode / ANNOTATION).is_file() for episode in episodes)
     return False
@@ -160,6 +186,8 @@ def cleanup_unit(raw, output_batch, unit_id, args, record, record_path):
     for episode in episodes:
         if episode.exists():
             shutil.rmtree(episode)
+    for marker in skipped_markers(output_batch, unit_id):
+        marker.unlink()
     record["cleanup"].update(status="done", finished_at=now(),
                              removed_episodes=[path.name for path in episodes])
     atomic_json(record_path, record)
@@ -180,6 +208,12 @@ def run_logged_stage(stage, args, raw, output_batch, unit_id, stream):
         for episode in episode_dirs(output_batch, unit_id):
             if patch_cam_imu(episode):
                 print(f"{episode.name}: fitted cam_imu written", file=stream, flush=True)
+        skipped = [json.loads(path.read_text(encoding="utf-8")) for path in skipped_markers(output_batch, unit_id)]
+        if skipped:
+            print(f"{unit_id}: convert skipped {len(skipped)} episode(s) with an out-of-range camera rate",
+                  flush=True)
+            return dict(skipped_episodes=[dict(name=Path(item["output"]).name, reason=item["skipped"],
+                                               error=item.get("error")) for item in skipped])
         return None
     if stage == "load":
         episodes = episode_dirs(output_batch, unit_id)
@@ -211,7 +245,49 @@ def run_logged_stage(stage, args, raw, output_batch, unit_id, stream):
                 command(annotate, stream)
             sync_task(episode)
         return None
+    if stage == "vio":
+        return run_vio(args, output_batch, unit_id, stream)
     raise ValueError(f"No logged command for {stage}")
+
+
+def run_vio(args, output_batch, unit_id, stream):
+    from publish_vio import publish
+
+    episodes = episode_dirs(output_batch, unit_id)
+    if not episodes:
+        raise ValueError(f"No converted episodes for {unit_id}")
+    # basalt_vio.py reuses any work directory with summary.json; a crashed run must be redone.
+    for episode in episodes:
+        summary_path = args.vio_root / episode.name / "summary.json"
+        if summary_path.is_file() and json.loads(summary_path.read_text(encoding="utf-8")).get("returncode") != 0:
+            shutil.rmtree(summary_path.parent)
+    print(f"{unit_id}: vio ({len(episodes)} episodes, Basalt)", file=stream, flush=True)
+    arguments = [args.python, "-u", BASALT_VIO, "--output-root", args.vio_root, "--basalt-root", args.basalt_root,
+                 "--workers", args.vio_workers, "--threads", args.vio_threads]
+    for episode in episodes:
+        arguments += ["--episode", episode]
+    # Exit code 1 only means some episode did not complete; per-episode summaries decide below.
+    subprocess.run([str(value) for value in arguments], cwd=REPO, check=False,
+                   stdout=stream, stderr=subprocess.STDOUT)
+    problems, counts = [], {}
+    for episode in episodes:
+        work = args.vio_root / episode.name
+        if not (work / "summary.json").is_file():
+            problems.append(f"{episode.name}: no Basalt summary")
+            continue
+        summary = json.loads((work / "summary.json").read_text(encoding="utf-8"))
+        if summary.get("returncode") != 0:
+            problems.append(f"{episode.name}: basalt_vio returncode {summary.get('returncode')}")
+            continue
+        if summary.get("status") != "complete":
+            status = "not_initialized"
+        else:
+            status = publish(episode, work)["status"]
+        counts[status] = counts.get(status, 0) + 1
+        print(f"{episode.name}: vio {status}", file=stream, flush=True)
+    if problems:
+        raise RuntimeError("; ".join(problems))
+    return counts
 
 
 def process_unit(uri, args, client, report):
@@ -282,18 +358,31 @@ def process_unit(uri, args, client, report):
                 episodes = episode_dirs(output_batch, unit)
                 if not episodes:
                     raise ValueError(f"No converted episodes for {unit}")
+                posed = [episode for episode in episodes if has_head_pose(episode)]
+                skipped = [episode.name for episode in episodes if episode not in posed]
+                if not posed:
+                    record["stages"][stage].update(status="skipped_no_pose", finished_at=now(),
+                                                   result=dict(episodes=[], skipped_no_pose=skipped))
+                    record.update(status="skipped", finished_at=now())
+                    atomic_json(record_path, record)
+                    print(f"SKIP {unit}: upload (no episode has a head pose; local data kept)", flush=True)
+                    return record
                 uploaded = []
-                for episode in episodes:
+                for episode in posed:
                     sync_task(episode)
                     destination = upload_plan(episode, args.destination)[0]["destination"]
                     result = client.upload_directory(
                         episode, destination, recursive_copy=True, exclude=UPLOAD_EXCLUDE)
                     # upload_directory already returns destination_uri; keep local path only.
                     uploaded.append(dict(result, local=str(episode)))
-                record["stages"][stage]["result"] = dict(episodes=uploaded)
+                record["stages"][stage]["result"] = dict(episodes=uploaded, skipped_no_pose=skipped)
+                if skipped:
+                    print(f"{unit}: upload skipped {len(skipped)} episode(s) without a head pose", flush=True)
             else:
                 with log.open("a", encoding="utf-8") as stream:
-                    run_logged_stage(stage, args, raw, output_batch, unit, stream)
+                    result = run_logged_stage(stage, args, raw, output_batch, unit, stream)
+                if result:
+                    record["stages"][stage]["result"] = result
             record["stages"][stage].update(status="done", finished_at=now())
         except Exception as error:
             record["stages"][stage].update(status="failed", finished_at=now(),
@@ -355,6 +444,11 @@ def main(argv=None):
                         help="Concurrent units; stages within each unit remain sequential")
     parser.add_argument("--jobs", type=int, default=64,
                         help="KS3 download jobs for each unit archive")
+    parser.add_argument("--vio-root", type=Path, default=Path.home() / "data/qiyuxiyin_basalt",
+                        help="Basalt work directories (kept after --delete-local)")
+    parser.add_argument("--basalt-root", type=Path, default=Path.home() / "Documents/basalt")
+    parser.add_argument("--vio-workers", type=int, default=2, help="Basalt episodes in parallel per unit")
+    parser.add_argument("--vio-threads", type=int, default=4, help="Threads per Basalt run")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--delete-local", dest="delete_local", action="store_true",
                          help="Delete local unit data after verified upload (default)")
@@ -364,8 +458,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.workers < 1 or args.jobs < 1 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
         parser.error("workers, jobs and sample-fps must be positive")
-    for name in ("raw_root", "output_root", "report_root", "ks3_tool", "ks3_config"):
+    if args.vio_workers < 1 or args.vio_threads < 1:
+        parser.error("vio-workers and vio-threads must be positive")
+    for name in ("raw_root", "output_root", "report_root", "ks3_tool", "ks3_config", "vio_root", "basalt_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
+    from basalt_vio import find_binary
+    if find_binary(args.basalt_root) is None:
+        parser.error(f"basalt_vio not found under {args.basalt_root}; build Basalt first")
     args.source, args.destination = prefix(args.source), prefix(args.destination)
     report = args.report_root / args.batch_id
     with batch_lock(report / ".lock"):
@@ -384,7 +483,7 @@ def main(argv=None):
         if rows:
             publish(rows, args.batch_id, args.destination,
                     args.report_root / "final_batch_csv", client)
-        return int(any(result.get("status") != "done" for result in results))
+        return int(any(result.get("status") not in ("done", "skipped") for result in results))
 
 
 if __name__ == "__main__":

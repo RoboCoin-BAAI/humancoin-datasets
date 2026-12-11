@@ -17,7 +17,7 @@ import sys
 
 from humancoin_datasets.download_data.gigaai.inventory import CLIP_NAME
 from humancoin_datasets.video_privacy_blur.batch import directory_lock, sha256, write_json
-from humancoin_datasets.video_privacy_blur.jianzhi_inplace import CAMERAS, process_video
+from humancoin_datasets.video_privacy_blur.base import CAMERAS, process_video
 
 
 def discover(root, start, end):
@@ -90,9 +90,9 @@ class ResidentWorker:
             self.log = None
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, default=Path.home() / 'data/gigaai_humancoin')
+def main(argv=None, find_videos=discover, default_root=Path.home() / 'data/gigaai_humancoin', description=__doc__):
+    parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--root', type=Path, default=default_root)
     parser.add_argument('--start', type=int, default=1)
     parser.add_argument('--end', type=int, default=1)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cpu')
@@ -112,7 +112,7 @@ def main(argv=None):
         parser.error('GPU list must be unique numeric indices')
     if state == root or root in state.parents:
         parser.error('State directory must be outside the input tree')
-    videos, errors = discover(root, args.start, args.end)
+    videos, errors = find_videos(root, args.start, args.end)
     print(json.dumps({'videos': len(videos), 'discovery_errors': errors}, ensure_ascii=False), flush=True)
     if errors or not videos:
         return 1

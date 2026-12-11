@@ -28,6 +28,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 import cv2
 import numpy as np
@@ -41,9 +42,16 @@ import vio
 
 # Basalt reads IMU timestamps as unsigned integers; episode times start near 0 s.
 CLOCK_OFFSET_NS = 1_000_000_000_000
-# EuRoC-level noise as in vio.py; the ICM42688 has no Allan calibration here.
-IMU_NOISE = dict(accel_noise_std=[2.0e-3] * 3, gyro_noise_std=[1.6968e-4] * 3,
-                 accel_bias_std=[3.0e-3] * 3, gyro_bias_std=[1.9393e-5] * 3)
+# Continuous-time densities (Basalt multiplies the white noise by sqrt(rate)). No Allan calibration
+# exists for the ICM42688; these match the noise seen in the quietest second of head-mounted
+# recordings. The EuRoC values (as in vio.py) were ~10x too small and made 2 of 4 test episodes diverge.
+IMU_NOISE = dict(accel_noise_std=2.0e-2, gyro_noise_std=2.0e-3, accel_bias_std=1.0e-3, gyro_bias_std=1.0e-4)
+# Applied on top of --config. More and denser keyframes keep fast head rotations constrained;
+# vio_max_states other than 3 trips a landmark assertion in Basalt.
+DEFAULT_BASALT_ROOT = Path.home() / "Documents/basalt"
+DEFAULT_OUTPUT_ROOT = Path.home() / "data/qiyuxiyin_basalt"
+CONFIG_OVERRIDES = {"config.vio_max_kfs": 10, "config.vio_new_kf_keypoints_thresh": 0.8,
+                    "config.vio_min_frames_after_kf": 3}
 
 
 def pose_json(transform):
@@ -95,7 +103,7 @@ def write_imu(episode, folder):
     return (len(stamps) - 1) / ((stamps[-1] - stamps[0]) * 1e-9)
 
 
-def write_calibration(path, new_matrix, size, transforms_cam_imu, imu_rate, vignette):
+def write_calibration(path, new_matrix, size, transforms_cam_imu, imu_rate, noise, vignette):
     intrinsics = dict(fx=float(new_matrix[0, 0]), fy=float(new_matrix[1, 1]),
                       cx=float(new_matrix[0, 2]), cy=float(new_matrix[1, 2]))
     calibration = dict(
@@ -103,8 +111,28 @@ def write_calibration(path, new_matrix, size, transforms_cam_imu, imu_rate, vign
         intrinsics=[dict(camera_type="pinhole", intrinsics=intrinsics) for _ in transforms_cam_imu],
         resolution=[[int(size[0]), int(size[1])] for _ in transforms_cam_imu],
         calib_accel_bias=[0.0] * 9, calib_gyro_bias=[0.0] * 12, imu_update_rate=float(round(imu_rate)),
-        **IMU_NOISE, cam_time_offset_ns=0, vignette=vignette[:len(transforms_cam_imu)])
+        **{key: [float(value)] * 3 for key, value in noise.items()},
+        cam_time_offset_ns=0, vignette=vignette[:len(transforms_cam_imu)])
     path.write_text(json.dumps({"value0": calibration}, indent=2) + "\n", encoding="utf-8")
+
+
+def write_config(path, source, overrides):
+    config = vio.read_json(source)
+    for key, value in overrides.items():
+        config["value0"][key] = value
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+
+def parse_override(text):
+    """KEY=VALUE for the Basalt config; VALUE is JSON (numbers, true/false) or a bare string."""
+    key, separator, value = text.partition("=")
+    if not separator or not key:
+        raise argparse.ArgumentTypeError(f"Expected KEY=VALUE, got {text!r}")
+    key = key if key.startswith("config.") else "config." + key
+    try:
+        return key, json.loads(value)
+    except json.JSONDecodeError:
+        return key, value
 
 
 def frame_aligned(trajectory_csv, frame_times, image_ns, shift, transform_imu_cam0, stereo):
@@ -132,6 +160,38 @@ def frame_aligned(trajectory_csv, frame_times, image_ns, shift, transform_imu_ca
         frame_index=np.arange(count), right_frame_index=np.arange(count) if stereo else np.full(count, -1),
         timestamp_camera=camera_times, timestamp_imu=np.where(valid, camera_times + shift, np.nan),
         status=np.where(valid, "valid", "not_estimated"), T_world_imu=world_imu, T_world_camera=world_camera)
+
+
+def find_binary(basalt_root=DEFAULT_BASALT_ROOT, binary=None):
+    root = Path(basalt_root).expanduser()
+    candidates = [Path(binary)] if binary else [
+        root / "build/release/basalt_vio", root / "build/relwithdebinfo/basalt_vio", Path.home() / ".local/bin/basalt_vio"]
+    return next((path.expanduser() for path in candidates if path.expanduser().is_file()), None)
+
+
+def run_basalt(command, cwd, log, log_path, timeout_s, exit_grace_s=10.0):
+    """Return code, or None on timeout. basalt_vio sometimes hangs in thread teardown after
+    writing the trajectory; such a run is killed and counted as successful."""
+    process = subprocess.Popen(command, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+    start = time.monotonic()
+    saved_at = None
+    while True:
+        try:
+            return process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.monotonic()
+        if saved_at is None and "Saved trajectory in" in log_path.read_text(errors="replace")[-4000:]:
+            saved_at = now
+        if saved_at is not None and now - saved_at > exit_grace_s:
+            process.kill()
+            process.wait()
+            log.write(f"\nKILLED: basalt_vio did not exit {exit_grace_s:g} s after saving the trajectory\n")
+            return 0
+        if now - start > timeout_s:
+            process.kill()
+            process.wait()
+            return None
 
 
 def process(episode, args, calibration, vignette):
@@ -164,36 +224,60 @@ def process(episode, args, calibration, vignette):
     if (np.diff(image_ns) <= 0).any():
         raise ValueError("Frame timestamps are not strictly increasing")
 
-    dataset = work / "dataset/mav0"
+    sides = ["left"] if args.mono else ["left", "right"]
+    dataset_root = args.image_cache.expanduser().resolve() / episode.name if args.image_cache else work / "dataset"
+    dataset = dataset_root / "mav0"
+    # The cached PNGs depend on the frame timestamps (time shift) and the undistorted view.
+    key = dict(shift=shift, width=size[0], height=size[1], focal=float(args.focal), clock_offset_ns=CLOCK_OFFSET_NS)
+    cached = args.image_cache and (dataset_root / "cache_key.json").is_file() and vio.read_json(
+        dataset_root / "cache_key.json") == key and all(
+        (dataset / f"cam{index}/data.csv").is_file() for index in range(len(sides)))
+    if not cached:
+        shutil.rmtree(dataset_root, ignore_errors=True)
     imu_rate = write_imu(episode, dataset / "imu0")
-    for index, side in enumerate(["left"] if args.mono else ["left", "right"]):
+    for index, side in enumerate(sides):
+        if cached:
+            continue
         print(f"[{episode.name}] frames {side}", flush=True)
         write_frames(episode / "videos/chunk-000" / vio.CAMERAS[side] / "episode_000000.mp4",
                      dataset / f"cam{index}", image_ns, cameras[side], new_matrix, size)
-    write_calibration(work / "basalt_calib.json", new_matrix, size, transforms, imu_rate, vignette)
-    shutil.copy2(args.config, work / "basalt_config.json")
+    if args.image_cache and not cached:
+        (dataset_root / "cache_key.json").write_text(json.dumps(key) + "\n", encoding="utf-8")
+    write_calibration(work / "basalt_calib.json", new_matrix, size, transforms, imu_rate, args.noise, vignette)
+    write_config(work / "basalt_config.json", args.config, args.overrides)
     manifest = dict(
         schema_version="1.0", backend="basalt", input_mode="qiyuxiyin_center_pinhole", session_dir=str(episode),
         T_imu_camera0=np.linalg.inv(transform_cam0_imu).tolist(), timeshift_cam_imu_s=shift,
         camera_mode="mono" if args.mono else "stereo", primary_camera=vio.CAMERAS["left"],
         cam_imu_source=str(args.cam_imu_report) if args.cam_imu_report else "cam_imu.py " + cam_imu.device_of(episode.name),
-        stereo_calibration=str(stereo_path), basalt_config=str(args.config), clock_offset_ns=CLOCK_OFFSET_NS)
+        stereo_calibration=str(stereo_path), basalt_config=str(args.config), config_overrides=args.overrides,
+        imu_noise=args.noise, clock_offset_ns=CLOCK_OFFSET_NS)
     (work / "run_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
     trajectory = work / "run/trajectory"
     trajectory.mkdir(parents=True)
-    command = [str(args.binary), "--dataset-path", str(work / "dataset"), "--dataset-type", "euroc",
+    command = [str(args.binary), "--dataset-path", str(dataset_root), "--dataset-type", "euroc",
                "--cam-calib", str(work / "basalt_calib.json"), "--config-path", str(work / "basalt_config.json"),
                "--show-gui", "0", "--save-trajectory", "euroc", "--use-imu", "1",
-               "--num-threads", str(args.threads)]
+               "--use-double", "1" if args.use_double else "0", "--num-threads", str(args.threads)]
     print(f"[{episode.name}] Basalt ({manifest['camera_mode']}, primary=head_left)", flush=True)
-    with (work / "basalt_console.log").open("w") as log:
-        try:
-            code = subprocess.run(command, cwd=trajectory, stdout=log, stderr=subprocess.STDOUT,
-                                  timeout=args.timeout_s).returncode
-        except subprocess.TimeoutExpired:
-            code = -1
-            log.write(f"\nTIMEOUT after {args.timeout_s} s\n")
+    # basalt_vio occasionally aborts in IMU preintegration on a corrupted (t_ns=0) sample under
+    # heavy load; the same input succeeds when rerun, so crashes (not timeouts) are retried.
+    for attempt in range(args.retries + 1):
+        (trajectory / "trajectory.csv").unlink(missing_ok=True)
+        with (work / "basalt_console.log").open("a" if attempt else "w") as log:
+            if attempt:
+                log.write(f"\nRETRY {attempt} after returncode {code}\n")
+                log.flush()
+            code = run_basalt(command, trajectory, log, work / "basalt_console.log", args.timeout_s)
+            if code is None:
+                code = -1
+                log.write(f"\nTIMEOUT after {args.timeout_s} s\n")
+                break
+        if code == 0:
+            break
+    manifest["attempts"] = attempt + 1
+    (work / "run_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     arrays = frame_aligned(trajectory / "trajectory.csv", frame_times, image_ns, shift,
                            np.linalg.inv(transform_cam0_imu), not args.mono)
     np.savez_compressed(trajectory / "trajectory.npz", **arrays)
@@ -204,8 +288,8 @@ def process(episode, args, calibration, vignette):
     summary = dict(episode=episode.name, returncode=code, backend="basalt", camera_mode=manifest["camera_mode"],
                    **vio.summarize(work / "run", work, shift))
     (work / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    if not args.keep_images:
-        shutil.rmtree(work / "dataset", ignore_errors=True)
+    if not args.keep_images and not args.image_cache:
+        shutil.rmtree(dataset_root, ignore_errors=True)
     return summary
 
 
@@ -213,8 +297,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--episode", action="append", type=Path, required=True,
                         help="Converted episode, or a batch directory of episodes; repeatable")
-    parser.add_argument("--output-root", type=Path, default=Path.home() / "data/qiyuxiyin_basalt")
-    parser.add_argument("--basalt-root", type=Path, default=Path.home() / "Documents/basalt")
+    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
+    parser.add_argument("--basalt-root", type=Path, default=DEFAULT_BASALT_ROOT)
     parser.add_argument("--binary", type=Path, help="Default: basalt_vio from the build tree or ~/.local/bin")
     parser.add_argument("--config", type=Path, help="Default: {basalt-root}/data/euroc_config.json")
     parser.add_argument("--cam-imu-report", type=Path,
@@ -228,16 +312,30 @@ def main():
     parser.add_argument("--workers", type=int, default=1, help="Episodes processed in parallel")
     parser.add_argument("--threads", type=int, default=8, help="Basalt threads per episode")
     parser.add_argument("--timeout-s", type=float, default=1800)
+    parser.add_argument("--retries", type=int, default=2, help="Reruns after a basalt_vio crash")
+    parser.add_argument("--use-double", action="store_true", help="Double-precision estimator (default float)")
+    parser.add_argument("--publish", action="store_true",
+                        help="Write observation.relative_head_pose(+_status) into each episode (publish_vio.py); "
+                             "trajectories failing the L1 checks are skipped")
     parser.add_argument("--keep-images", action="store_true", help="Keep the temporary EuRoC PNG dataset")
     parser.add_argument("--overwrite", action="store_true", help="Rerun episodes that already have summary.json")
+    parser.add_argument("--image-cache", type=Path,
+                        help="Keep the EuRoC PNG datasets here and reuse them across runs (parameter sweeps); "
+                             "fill it once before running several sweeps against it in parallel")
+    for name, default in IMU_NOISE.items():
+        parser.add_argument("--" + name.replace("_", "-"), type=float, default=default,
+                            help=f"Continuous-time density (default {default:g})")
+    parser.add_argument("--set", dest="overrides", action="append", type=parse_override, default=[],
+                        metavar="KEY=VALUE",
+                        help=f"Basalt config override on top of {CONFIG_OVERRIDES}; repeatable")
     args = parser.parse_args()
     if args.workers < 1 or args.threads < 1:
         parser.error("--workers and --threads must be >= 1")
+    args.noise = {name: getattr(args, name) for name in IMU_NOISE}
+    args.overrides = {**CONFIG_OVERRIDES, **dict(args.overrides)}
 
     root = args.basalt_root.expanduser().resolve()
-    candidates = [args.binary] if args.binary else [
-        root / "build/release/basalt_vio", root / "build/relwithdebinfo/basalt_vio", Path.home() / ".local/bin/basalt_vio"]
-    args.binary = next((path.expanduser() for path in candidates if path and path.expanduser().is_file()), None)
+    args.binary = find_binary(root, args.binary)
     if args.binary is None:
         parser.error("basalt_vio not found; build basalt or pass --binary")
     args.config = (args.config or root / "data/euroc_config.json").expanduser().resolve()
@@ -256,10 +354,18 @@ def main():
 
     def run(episode):
         try:
-            return process(episode, args, report or cam_imu.calibration(cam_imu.device_of(episode.name)), vignette)
+            result = process(episode, args, report or cam_imu.calibration(cam_imu.device_of(episode.name)), vignette)
         except Exception as error:
             print(f"FAILED {episode.name}: {error}", flush=True)
             return dict(episode=episode.name, status="failed", error=str(error))
+        if args.publish and result.get("status") == "complete":
+            from publish_vio import publish
+            try:
+                result["publish"] = publish(episode, args.output_root.expanduser().resolve() / episode.name)["status"]
+            except (OSError, ValueError, KeyError) as error:
+                result["publish"] = "failed"
+                print(f"PUBLISH FAILED {episode.name}: {error}", flush=True)
+        return result
 
     results = []
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -267,12 +373,14 @@ def main():
             result = future.result()
             results.append(result)
             brief = {key: result.get(key) for key in
-                     ("episode", "status", "valid_ratio", "max_speed_m_s", "reused", "error")
+                     ("episode", "status", "valid_ratio", "max_speed_m_s", "reused", "publish", "error")
                      if result.get(key) is not None}
             print(f"[{len(results)}/{len(episodes)}] " + json.dumps(brief, ensure_ascii=False), flush=True)
     counts = {}
     for result in results:
         counts[result.get("status") or "unknown"] = counts.get(result.get("status") or "unknown", 0) + 1
+        if "publish" in result:
+            counts["publish_" + result["publish"]] = counts.get("publish_" + result["publish"], 0) + 1
     print(json.dumps(dict(episodes=len(episodes), **counts)), flush=True)
     return int(any(item.get("status") != "complete" for item in results))
 
