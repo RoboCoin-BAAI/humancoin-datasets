@@ -17,7 +17,8 @@ if __package__ in (None, ""):
 from humancoin_datasets.common.processes import run_logged_command
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.base.run import read_batch
-from humancoin_datasets.download_data.downloader import RECEIPT, KS3Downloader
+from humancoin_datasets.download_data.downloader import RECEIPT
+from humancoin_datasets.download_data.wujiedongli.episodes import EpisodeDownloads
 from humancoin_datasets.download_data.wujiedongli.inventory import SOURCE, TASK
 from humancoin_datasets.upload_data.base.cleanup import file_sizes
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
@@ -50,27 +51,15 @@ def batch_sources(batch, local_csv, client):
     return sources
 
 
-def convert_task(raw, output, *, ffmpeg, on_episode):
-    from format_convert.wujiedongli.convert_wujiedongli import convert
+def process_task(source, raw_batch, output, report, args, client):
+    from format_convert.wujiedongli import convert_wujiedongli as converter
 
-    return convert(raw, output, ffmpeg=ffmpeg, resume=True, on_episode=on_episode)
-
-
-def process_task(source, output, report, downloader, args, client):
     task = source.rstrip("/").rsplit("/", 1)[-1]
-    raw = downloader.download(source).path
-    print(f"{task}: converting {raw}", flush=True)
-    count = read_metadata(raw / "meta/info.json")["total_episodes"]
-    if type(count) is not int or count < 1:
-        raise ValueError(f"Invalid episode count: {raw}")
-    episodes = {output / f"{task}-episode_{index:06d}" for index in range(count)}
-    if set(output.glob(f"{task}-episode_*")) - episodes:
-        raise ValueError(f"Unexpected converted episodes for {task}: {output}")
+    raw = raw_batch / task
+    downloads = EpisodeDownloads(source, raw, client)
     uploaded = {}
 
     def process_episode(episode):
-        if episode not in episodes or episode in uploaded or episode.is_symlink() or not episode.is_dir():
-            raise ValueError(f"Expected a converted episode directory: {episode}")
         print(f"{episode.name}: checking HumanCoin load", flush=True)
         run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
                             "--dataset", str(episode), "--mode", "sampled"],
@@ -84,9 +73,20 @@ def process_task(source, output, report, downloader, args, client):
         item = plan_episode(episode, args.destination)
         uploaded[episode] = (item[2], upload_episode(item, client))
 
-    _, failed = convert_task(raw, output, ffmpeg=shutil.which(args.ffmpeg), on_episode=process_episode)
-    if failed or set(uploaded) != episodes:
-        raise RuntimeError(f"{task}: verified {len(uploaded)} of {count} episodes")
+    ffmpeg = shutil.which(args.ffmpeg)
+    with ThreadPoolExecutor(max_workers=min(args.jobs, 5)) as pool:
+        downloads.download_metadata(pool)
+        info, episodes, stats, tasks = converter.read_task_metadata(raw)
+        targets = [output / f"{task}-episode_{row['episode_index']:06d}" for row in episodes]
+        if set(output.glob(f"{task}-episode_*")) - set(targets):
+            raise ValueError(f"Unexpected converted episodes for {task}: {output}")
+        for row, target in zip(episodes, targets):
+            print(f"{target.name}: downloading source objects", flush=True)
+            downloads.download(converter.episode_files(info, row), pool)
+            if not converter.reuse_episode(target, row["length"]):
+                converter.convert_downloaded_episode(raw, target, info, row, stats, tasks, ffmpeg=ffmpeg)
+            process_episode(target)
+        downloads.save_receipt()
     return uploaded
 
 
@@ -130,10 +130,10 @@ def run_batch(batch, sources, args, client):
             match = FLAT_EPISODE.fullmatch(entry.name)
             if match is None or match[1] not in names:
                 raise ValueError(f"Unexpected conversion directory: {entry}")
-        downloader = KS3Downloader(raw, args.ks3_tool, args.ks3_config, args.jobs)
+        episode_raw = raw / "episodes"
         rows, receipts, failures = [], [], 0
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            pending = {pool.submit(process_task, source, output, report, downloader, args, client): source
+            pending = {pool.submit(process_task, source, episode_raw, output, report, args, client): source
                        for source in sources}
             for future in as_completed(pending):
                 source = pending[future]
@@ -152,7 +152,7 @@ def run_batch(batch, sources, args, client):
             raise ValueError(f"Converted episodes do not match the source batch: {output}")
         publish(rows, batch, args.destination, args.output_root / "final_batch_csv", client)
         if args.delete_local:
-            cleanup_batch(sources, raw, receipts)
+            cleanup_batch(sources, episode_raw, receipts)
             print(f"{batch}: removed verified local task directories", flush=True)
 
 
@@ -177,7 +177,7 @@ def main(argv=None):
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--cap", type=float, default=0, help="Argus spending limit per episode in USD; 0 disables it")
     parser.add_argument("--workers", type=int, default=1, help="Concurrent tasks within each batch")
-    parser.add_argument("--jobs", type=int, default=8, help="Concurrent KS3 download transfers per task")
+    parser.add_argument("--jobs", type=int, default=8, help="Concurrent KS3 objects per episode, up to five")
     parser.add_argument("--dry-run", action="store_true", help="Preview task sources without processing them")
     retention = parser.add_mutually_exclusive_group()
     retention.add_argument("--keep-local", dest="delete_local", action="store_false")

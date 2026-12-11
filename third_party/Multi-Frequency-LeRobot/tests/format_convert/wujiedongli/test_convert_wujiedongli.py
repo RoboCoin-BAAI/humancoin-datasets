@@ -18,6 +18,7 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
     data_path = "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
     video_path = "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"
     episode = {"episode_index": 0, "length": 2, "tasks": ["test"],
+               "dataset_from_index": 0, "dataset_to_index": 2,
                "data/chunk_index": 0, "data/file_index": 0}
     columns = dict(timestamp=[0., 1 / 30], frame_index=[0, 1], index=[0, 1],
                    episode_index=[0, 0], task_index=[0, 0],
@@ -66,7 +67,7 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
     header = ",".join(("episode_index", "timestamp", *converter.IMU_COLUMNS.values()))
     (source / imu).write_text(header + "\n0,-1,1,2,3,4,5,6\n0,-0.99,2,3,4,5,6,7\n")
 
-    second = dict(episode, episode_index=1, tasks=["second"])
+    second = dict(episode, episode_index=1, tasks=["second"], dataset_from_index=2, dataset_to_index=4)
     second["data/file_index"] = 1
     pq.write_table(pa.table({**columns, "episode_index": [1, 1], "index": [2, 3], "task_index": [2, 2]}),
                    source / data_path.format(chunk_index=0, file_index=1))
@@ -136,7 +137,10 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
         assert "shape" not in source_info["features"][converter.IMU]
         assert staged_info["features"][converter.IMU]["shape"] == [6]
         assert (staged / "meta/tasks.parquet").is_file()
-        for index in range(2):
+        records = converter.pq.read_table(staged / "meta/episodes/chunk-000/file-000.parquet").to_pylist()
+        assert len(records) == staged_info["total_episodes"]
+        for record in records:
+            index = record["episode_index"]
             path = staged / data_path.format(chunk_index=0, file_index=index)
             table = pq.read_table(path)
             if index == 0:
@@ -170,6 +174,17 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
     assert len(nvidia_calls) == 2 and all(not path.exists() for path in nvidia_calls)
     assert converter.main(["--source", str(batch), "--output-dir", str(converted), "--resume"]) == 0
     assert len(nvidia_calls) == 2
+    single_source = tmp_path / "selected"
+    shutil.copytree(source / "meta", single_source / "meta")
+    source_info, rows, stats, tasks = converter.read_task_metadata(single_source)
+    for relative in converter.episode_files(source_info, rows[1]):
+        destination = single_source / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / relative, destination)
+    selected = converted / "selected-episode_000001"
+    converter.convert_downloaded_episode(single_source, selected, source_info, rows[1], stats, tasks,
+                                         ffmpeg=sys.executable)
+    assert (selected / "data/chunk-000/episode_000000/master_index.parquet").is_file()
     data = output / "data/chunk-000/episode_000000"
     assert pq.read_table(data / "master_index.parquet")["timestamp"].to_pylist() == [0., .034]
     assert pq.read_table(data / f"{converter.POSE}.parquet")["x"].to_pylist() == [1., 3.]

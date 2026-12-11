@@ -4,10 +4,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from humancoin_datasets.download_data.downloader import RECEIPT
 from humancoin_datasets.download_data_gpu.base.batch import read_mapping
 from humancoin_datasets.upload_data.wujiedongli import run
 from scripts.wujiedongli import pipeline
+from format_convert.wujiedongli import convert_wujiedongli as converter
 
 
 @pytest.mark.parametrize("failure", [None, "load", "annotation", "upload"])
@@ -18,37 +18,32 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
                            cap=0, workers=2, jobs=1, ks3_tool=None, ks3_config=None,
                            destination=run.DESTINATION, delete_local=True)
     source = run.SOURCE + "task-129/"
-    raw = args.raw_root / batch / "task-129"
+    raw = args.raw_root / batch / "episodes/task-129"
     converted = args.output_root / batch
     first_episode = converted / "task-129-episode_000000"
     objects = {}
     loaded, annotated, uploaded = [], [], []
+    rows = [{"episode_index": index, "length": 2} for index in range(2)]
+    metadata = {"meta/info.json", "meta/episodes_stats.jsonl", "meta/tasks.jsonl",
+                "meta/episodes/chunk-000/file-000.parquet"}
+    media = [{"data/shared.parquet", f"videos/episode-{index}"} for index in range(2)]
+    downloaded = set()
 
     def write(path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding="utf-8")
 
-    class Downloader:
-        def __init__(self, *args):
-            pass
+    def read_task_metadata(path):
+        assert path == raw and downloaded == metadata
+        return {}, rows, {}, {}
 
-        def download(self, uri):
-            assert uri == source
-            info = raw / "meta/info.json"
-            write(info, {"total_episodes": 2})
-            write(raw / RECEIPT, {"source": uri, "files": {"meta/info.json": info.stat().st_size}})
-            return SimpleNamespace(path=raw)
-
-    def convert_task(source, output, *, ffmpeg, on_episode):
-        assert source == raw and output == converted
+    def convert_episode(source, sample, info, row, stats, tasks, *, ffmpeg):
+        index = row["episode_index"]
+        assert source == raw and sample.parent == converted and len(uploaded) == index
+        assert downloaded == metadata.union(*media[:index + 1])
         features = {key: dict(dtype="video", shape=[1080, 1920, 3], fps=30) for key in run.STEREO_KEYS}
-        for index in range(2):
-            assert len(uploaded) == index
-            sample = output / f"task-129-episode_{index:06d}"
-            write(sample / "meta/info.json", dict(codebase_version="v2.1", total_episodes=1, features=features))
-            write(sample / "meta/episodes.jsonl", dict(episode_index=0))
-            on_episode(sample)
-        return 2, 0
+        write(sample / "meta/info.json", dict(codebase_version="v2.1", total_episodes=1, features=features))
+        write(sample / "meta/episodes.jsonl", dict(episode_index=0))
 
     def stage(command, log_path, *, cwd):
         if command[1] == "-m":
@@ -72,6 +67,19 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
                                    task_name="organize desk"))
 
     class Client:
+        def objects(self, uri):
+            assert uri == source
+            return [{"uri": source + path, "size": 1}
+                    for path in metadata.union(*media, {"unrelated-object"})]
+
+        def download(self, item, target):
+            relative = item["source_uri"].removeprefix(source)
+            assert relative in metadata | media[len(uploaded)]
+            assert relative not in downloaded
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"x")
+            downloaded.add(relative)
+
         def upload_directory(self, sample, target, **kwargs):
             assert raw.is_dir() and first_episode.is_dir()
             assert sample == annotated[-1]
@@ -88,8 +96,9 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
             else:
                 objects[target] = Path(source).read_bytes()
 
-    monkeypatch.setattr(pipeline, "KS3Downloader", Downloader)
-    monkeypatch.setattr(pipeline, "convert_task", convert_task)
+    monkeypatch.setattr(converter, "read_task_metadata", read_task_metadata)
+    monkeypatch.setattr(converter, "episode_files", lambda info, row: sorted(media[row["episode_index"]]))
+    monkeypatch.setattr(converter, "convert_downloaded_episode", convert_episode)
     monkeypatch.setattr(pipeline, "run_logged_command", stage)
     def unexpected_load(*args, **kwargs):
         pytest.fail("The pipeline should load converted episodes once before annotation")

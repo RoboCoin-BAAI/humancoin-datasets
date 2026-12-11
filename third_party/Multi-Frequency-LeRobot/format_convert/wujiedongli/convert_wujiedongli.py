@@ -91,7 +91,7 @@ def stage_input(source, target):
         shutil.copy2(source, target)
 
 
-def run_nvidia_conversion(source, workspace, info, episodes, tasks):
+def run_nvidia_conversion(source, workspace, info, episodes, tasks, *, subset=False):
     # NVIDIA replaces the local dataset directory in place. Only give it paths in this workspace.
     staged = workspace / "dataset"
     meta = staged / "meta"
@@ -100,10 +100,16 @@ def run_nvidia_conversion(source, workspace, info, episodes, tasks):
     imu_feature = staged_info["features"].get(IMU)
     if imu_feature is not None:
         imu_feature.setdefault("shape", [len(IMU_COLUMNS)])
+    if subset:
+        staged_info.update(total_episodes=len(episodes), total_frames=sum(row["length"] for row in episodes))
+        episode_index = meta / "episodes/chunk-000/file-000.parquet"
+        episode_index.parent.mkdir(parents=True)
+        pq.write_table(pa.Table.from_pylist(episodes), episode_index)
+    else:
+        for path in (source / "meta/episodes").glob("chunk-*/file-*.parquet"):
+            relative = path.relative_to(source)
+            stage_input(source_file(source, relative), staged / relative)
     (meta / "info.json").write_text(json.dumps(staged_info), encoding="utf-8")
-    for path in (source / "meta/episodes").glob("chunk-*/file-*.parquet"):
-        relative = path.relative_to(source)
-        stage_input(source_file(source, relative), staged / relative)
     task_path = "meta/tasks.parquet"
     if (source / task_path).is_file():
         stage_input(source_file(source, task_path), staged / task_path)
@@ -112,7 +118,13 @@ def run_nvidia_conversion(source, workspace, info, episodes, tasks):
 
     for episode in episodes:
         indices = dict(chunk_index=episode["data/chunk_index"], file_index=episode["data/file_index"])
-        stage_input(source_file(source, info["data_path"].format(**indices)), staged / NVIDIA_DATA_PATH.format(**indices))
+        data = source_file(source, info["data_path"].format(**indices))
+        target = staged / NVIDIA_DATA_PATH.format(**indices)
+        if subset:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pq.read_table(data, filters=[("episode_index", "=", episode["episode_index"])]), target)
+        else:
+            stage_input(data, target)
         for key in SOURCE_RGB.values():
             prefix = f"videos/{key}"
             indices = dict(video_key=key, chunk_index=episode[f"{prefix}/chunk_index"],
@@ -132,7 +144,7 @@ def run_nvidia_conversion(source, workspace, info, episodes, tasks):
 
     converted = json.loads((staged / "meta/info.json").read_text(encoding="utf-8"))
     if (converted["codebase_version"] != "v2.1" or converted["total_episodes"] != len(episodes)
-            or converted["total_frames"] != info["total_frames"]):
+            or converted["total_frames"] != staged_info["total_frames"]):
         raise ValueError("NVIDIA output version or dataset counts disagree with the source")
     return staged, converted
 
@@ -364,10 +376,7 @@ def convert_episode(source, stage, info, episode, stats, features, task_names, s
     write_dataset_manifest(stage, result, source.name, calibration)
 
 
-def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
-    source, output = Path(source).expanduser().resolve(), Path(output).expanduser().resolve()
-    if output.is_relative_to(source):
-        raise ValueError(f"Task output must be a directory outside the source: {output}")
+def read_task_metadata(source):
     info = json.loads((source / "meta/info.json").read_text(encoding="utf-8"))
     if info["codebase_version"] != "v3.0" or not np.isfinite(info["fps"]) or info["fps"] <= 0:
         raise ValueError("Expected a Wujiedongli v3.0 task with finite positive FPS")
@@ -378,6 +387,58 @@ def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
         raise ValueError("Episode index disagrees with meta/info.json")
     stats = {row["episode_index"]: row["stats"] for row in read_jsonl(source / "meta/episodes_stats.jsonl")}
     tasks = {row["task_index"]: row["task"] for row in read_jsonl(source / "meta/tasks.jsonl")}
+    return info, episodes, stats, tasks
+
+
+def episode_files(info, episode):
+    paths = [info["data_path"].format(chunk_index=episode["data/chunk_index"],
+                                      file_index=episode["data/file_index"])]
+    for key in SOURCE_RGB.values():
+        feature = f"videos/{key}"
+        paths.append(info["video_path"].format(video_key=key, chunk_index=episode[f"{feature}/chunk_index"],
+                                               file_index=episode[f"{feature}/file_index"]))
+    paths.extend((episode[f"depths/{SOURCE_DEPTH}/path"], episode[f"sensors/{IMU}/path"]))
+    return paths
+
+
+def reuse_episode(target, length):
+    if target.is_symlink():
+        raise ValueError(f"Unsafe episode directory: {target}")
+    if not target.exists():
+        return False
+    existing = read_jsonl(target / "meta/episodes.jsonl")
+    metadata = json.loads((target / "meta/info.json").read_text(encoding="utf-8"))
+    if (len(existing) != 1 or existing[0].get("length") != length or metadata.get("total_frames") != length):
+        raise ValueError(f"Existing episode does not match its source: {target}")
+    return True
+
+
+def write_episode(source, target, info, row, stats, features, tasks, start_index, intermediate, v21, ffmpeg):
+    ep = row["episode_index"]
+    relative = v21["data_path"].format(episode_chunk=ep // v21["chunks_size"], episode_index=ep)
+    table = pq.read_table(source_file(intermediate, relative))
+    with TemporaryDirectory(prefix=f".{target.name}.partial-", dir=target.parent) as directory:
+        stage = Path(directory)
+        convert_episode(source, stage, info, row, stats[ep], features, tasks, start_index,
+                        table=table, codebase_version=v21["codebase_version"], ffmpeg=ffmpeg)
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"Refusing to overwrite: {target}")
+        stage.rename(target)
+    print(f"{target}: {row['length']} master frames", flush=True)
+
+
+def convert_downloaded_episode(source, target, info, row, stats, tasks, *, ffmpeg):
+    with TemporaryDirectory(prefix=f".{target.name}.nvidia-", dir=target.parent) as temp:
+        intermediate, v21 = run_nvidia_conversion(source, Path(temp), info, [row], tasks, subset=True)
+        write_episode(source, target, info, row, stats, feature_specs(info), tasks, row["dataset_from_index"],
+                      intermediate, v21, ffmpeg)
+
+
+def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
+    source, output = Path(source).expanduser().resolve(), Path(output).expanduser().resolve()
+    if output.is_relative_to(source):
+        raise ValueError(f"Task output must be a directory outside the source: {output}")
+    info, episodes, stats, tasks = read_task_metadata(source)
     features = feature_specs(info)
     output.mkdir(parents=True, exist_ok=True)
     start = converted = failed = 0
@@ -390,12 +451,7 @@ def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
         try:
             if target.is_symlink():
                 raise ValueError(f"Unsafe episode directory: {target}")
-            if resume and target.exists():
-                existing = read_jsonl(target / "meta/episodes.jsonl")
-                metadata = json.loads((target / "meta/info.json").read_text(encoding="utf-8"))
-                if (len(existing) != 1 or existing[0].get("length") != row["length"]
-                        or metadata.get("total_frames") != row["length"]):
-                    raise ValueError(f"Existing episode does not match its source: {target}")
+            if resume and reuse_episode(target, row["length"]):
                 ready.append((row, start_index, target, True))
                 continue
             if target.exists() or target.is_symlink():
@@ -412,23 +468,14 @@ def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
             intermediate, v21 = run_nvidia_conversion(source, Path(temp), info, episodes, tasks)
         for row, start_index, target, reused in ready:
             if not reused:
-                ep = row["episode_index"]
                 try:
-                    relative = v21["data_path"].format(episode_chunk=ep // v21["chunks_size"], episode_index=ep)
-                    table = pq.read_table(source_file(intermediate, relative))
-                    with TemporaryDirectory(prefix=f".{target.name}.partial-", dir=output) as directory:
-                        stage = Path(directory)
-                        convert_episode(source, stage, info, row, stats[ep], features, tasks, start_index,
-                                        table=table, codebase_version=v21["codebase_version"], ffmpeg=ffmpeg)
-                        if target.exists() or target.is_symlink():
-                            raise FileExistsError(f"Refusing to overwrite: {target}")
-                        stage.rename(target)
+                    write_episode(source, target, info, row, stats, features, tasks, start_index,
+                                  intermediate, v21, ffmpeg)
                 except Exception as error:
                     failed += 1
                     print(f"Failed {target}: {error}", file=sys.stderr, flush=True)
                     continue
                 converted += 1
-                print(f"{target}: {row['length']} master frames", flush=True)
             if on_episode is not None:
                 on_episode(target)
     return converted, failed
