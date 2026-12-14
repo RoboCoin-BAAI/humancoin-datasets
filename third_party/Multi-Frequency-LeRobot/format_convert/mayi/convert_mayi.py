@@ -5,17 +5,15 @@ Source is the Mayi LeRobot v3.0 root (``meta/``, ``data/``, ``videos/``) plus th
 
 - ``rectified_sbs.mp4`` — stereo-rectified side-by-side (left|right)
 - ``rect_calib.json`` — rectified K / crop / R_raw→rect / baseline (read only)
-- ``video_info.json`` — ``T_left_to_right`` / ``T_imu_to_right`` / IMU params (read only)
+- ``video_info.json`` — ``T_left_to_right`` (and optional IMU fields, not published)
 
 Published videos are the split half-frames named
 ``observation.images.head_*_rectified``. Hand/pose stay in the provider raw
 left-camera frame (as delivered in parquet).
 
-Published calibrations follow the BodenAI layout:
+Published calibrations (no IMU files — raw IMU not in delivery):
 
 - ``camera-camchain.yaml``
-- ``camera_imu-camchain-imucam.yaml``
-- ``camera_imu-imu.yaml``
 - ``dataset_manifest.json``
 - ``source_geometry.json``
 
@@ -28,7 +26,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -233,36 +230,18 @@ def matrix_rows(matrix) -> list[list[float]]:
     return [[float(value) for value in row] for row in matrix]
 
 
-def parse_timeshift_cam_imu(video_info: dict) -> float:
-    """Prefer provider YAML timeshift; fall back to 0 when absent."""
-    text = video_info.get("imu_calibration_yaml")
-    if isinstance(text, str) and text.strip():
-        match = re.search(r"timeshift_cam_imu:\s*([-+0-9.eE]+)", text)
-        if match:
-            return float(match.group(1))
-    return 0.0
-
-
-def write_kalibr_camchains(directory: Path, *, left_k, right_k, width: int, height: int,
-                           t_left_to_right: np.ndarray, video_info: dict):
-    """Write the same Kalibr trio as BodenAI for rectified stereo + IMU."""
+def write_camera_camchain(directory: Path, *, left_k, right_k, width: int, height: int,
+                          t_left_to_right: np.ndarray):
+    """Write stereo-only Kalibr ``camera-camchain.yaml`` (no IMU — raw IMU not delivered)."""
     try:
         import yaml
     except ImportError as error:
-        raise ImportError("PyYAML is required to write Mayi Kalibr camchains") from error
+        raise ImportError("PyYAML is required to write Mayi camera-camchain") from error
 
     directory.mkdir(parents=True, exist_ok=True)
-    if "T_imu_to_right" not in video_info:
-        raise ValueError("video_info.json missing T_imu_to_right for Kalibr camchains")
-    t_right_imu = transform_matrix(video_info["T_imu_to_right"])
-    t_left_imu = np.linalg.inv(t_left_to_right) @ t_right_imu
-    timeshift = parse_timeshift_cam_imu(video_info)
 
-    def camera_entry(intrinsics_k, *, overlaps, T_cam_imu, video_feature, rostopic,
-                     T_cn_cnm1=None):
+    def camera_entry(intrinsics_k, *, overlaps, video_feature, rostopic, T_cn_cnm1=None):
         entry = dict(
-            T_cam_imu=matrix_rows(T_cam_imu),
-            timeshift_cam_imu=float(timeshift),
             camera_model="pinhole",
             distortion_model="radtan",
             distortion_coeffs=[0.0, 0.0, 0.0, 0.0],
@@ -277,45 +256,17 @@ def write_kalibr_camchains(directory: Path, *, left_k, right_k, width: int, heig
             entry["T_cn_cnm1"] = matrix_rows(T_cn_cnm1)
         return entry
 
-    imucam = {
+    chain = {
         "cam0": camera_entry(
-            left_k, overlaps=[1], T_cam_imu=t_left_imu, video_feature=LEFT_KEY,
+            left_k, overlaps=[1], video_feature=LEFT_KEY,
             rostopic="/mayi/ego/stereo/left/image_rect"),
         "cam1": camera_entry(
-            right_k, overlaps=[0], T_cam_imu=t_right_imu, video_feature=RIGHT_KEY,
+            right_k, overlaps=[0], video_feature=RIGHT_KEY,
             rostopic="/mayi/ego/stereo/right/image_rect", T_cn_cnm1=t_left_to_right),
     }
-    chain = {
-        key: {name: value for name, value in camera.items()
-              if name not in ("T_cam_imu", "timeshift_cam_imu")}
-        for key, camera in imucam.items()
-    }
-
-    params = video_info.get("imu_params") or {}
-    eye3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-    imu = dict(imu0=dict(
-        T_i_b=[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0],
-               [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
-        accelerometer_noise_density=float(params.get("NoiseAcc", 2.0e-3)),
-        accelerometer_random_walk=float(params.get("AccWalk", 3.0e-3)),
-        gyroscope_noise_density=float(params.get("NoiseGyro", 1.6968e-4)),
-        gyroscope_random_walk=float(params.get("GyroWalk", 1.9393e-5)),
-        model="kalibr",
-        time_offset=0.0,
-        update_rate=float(params.get("Frequency", 1000.0)),
-        rostopic="/imu_data_raw",
-        Tw=eye3, R_IMUtoGYRO=eye3, Ta=eye3, R_IMUtoACC=eye3,
-        Tg=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-        noise_source="supplement video_info.json imu_params used as Kalibr densities",
-    ))
-
-    for name, document in (
-        ("camera_imu-camchain-imucam.yaml", imucam),
-        ("camera-camchain.yaml", chain),
-        ("camera_imu-imu.yaml", imu),
-    ):
-        (directory / name).write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
-    return imucam, chain
+    (directory / "camera-camchain.yaml").write_text(
+        yaml.safe_dump(chain, sort_keys=False), encoding="utf-8")
+    return chain
 
 
 def write_segment(work: Path, *, source: Path, episode_index: int, segment_index: int,
@@ -450,10 +401,10 @@ def write_segment(work: Path, *, source: Path, episode_index: int, segment_index
 
     calib_dir = work / "calibrations"
     calib_dir.mkdir(parents=True)
-    imucam, chain = write_kalibr_camchains(
+    chain = write_camera_camchain(
         calib_dir,
         left_k=left_k, right_k=right_k, width=width, height=height,
-        t_left_to_right=t_left_to_right, video_info=video_info)
+        t_left_to_right=t_left_to_right)
 
     left_shape = video_features[LEFT_KEY]["shape"]
     right_shape = video_features[RIGHT_KEY]["shape"]
@@ -489,7 +440,7 @@ def write_segment(work: Path, *, source: Path, episode_index: int, segment_index
         supplement=str(supplement.relative_to(source)) if source in supplement.parents else supplement.name,
         note=("Videos from supplement_20261210/rectified_sbs.mp4 (split left/right). "
               "Pose/hands remain in raw left-camera frame per provider parquet. "
-              "Calibrations match BodenAI Kalibr file names."),
+              "Stereo camera-camchain only; IMU yaml omitted (no raw IMU)."),
     )
     write_json(calib_dir / "dataset_manifest.json", manifest)
     write_json(calib_dir / "source_geometry.json", dict(
@@ -503,27 +454,18 @@ def write_segment(work: Path, *, source: Path, episode_index: int, segment_index
         intrinsics_source="supplement rect_calib.json K_rect_left/right",
         baseline_m=baseline,
         baseline_status="present_in_supplement",
-        T_cam_imu_convention=(
-            "Kalibr T_cam_imu: cam0=inv(T_left_to_right)@T_imu_to_right, "
-            "cam1=T_imu_to_right from supplement video_info.json"),
-        timeshift_cam_imu_source="supplement video_info.json imu_calibration_yaml timeshift_cam_imu",
-        kalibr_files=[
-            "camera_imu-camchain-imucam.yaml",
-            "camera-camchain.yaml",
-            "camera_imu-imu.yaml",
-        ],
+        kalibr_files=["camera-camchain.yaml"],
         camera_count=2,
-        imu_to_camera_status="written_to_camera_imu-camchain-imucam.yaml",
+        imu_to_camera_status="omitted_no_raw_imu",
         undistortion_status="provider_rectified_supplement",
         stereo_rectification_status="provider_rectified_supplement",
         stereo_extrinsics_status="present_in_video_info.T_left_to_right",
         T_left_to_right=t_left_to_right.tolist(),
         hand_projection_upload="not_uploaded; QC overlay only",
-        imu_raw_status=("imu mcap not in delivery; T_imu_to_right / imu_params present in video_info"
-                        if video_info.get("T_imu_to_right") else "missing"),
+        imu_raw_status="imu mcap not in delivery; IMU yaml not published",
         camchain_preview=dict(
-            cam0_video_feature=imucam["cam0"]["video_feature"],
-            cam1_video_feature=imucam.get("cam1", {}).get("video_feature"),
+            cam0_video_feature=chain["cam0"]["video_feature"],
+            cam1_video_feature=chain.get("cam1", {}).get("video_feature"),
             cam1_T_cn_cnm1=chain.get("cam1", {}).get("T_cn_cnm1"),
         ),
     ))
