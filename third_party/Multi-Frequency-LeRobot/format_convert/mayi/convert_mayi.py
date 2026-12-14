@@ -517,7 +517,7 @@ def convert(source: Path, output: Path, episode_index: int, ffmpeg: str = "ffmpe
     finals = [output / f"{name}_{index}" for index in range(1, len(ranges) + 1)]
     stages = []
     results = []
-    output.mkdir(parents=True, exist_ok=False)
+    # Do not pre-create ``output``: an empty dir after SIGKILL would block pipeline retry.
     try:
         with tempfile.TemporaryDirectory(prefix="mayi_convert_", dir=str(output.parent)) as temporary:
             temporary = Path(temporary)
@@ -531,6 +531,7 @@ def convert(source: Path, output: Path, episode_index: int, ffmpeg: str = "ffmpe
                     final_name=finals[index - 1].name, supplement=supplement,
                     rect_calib=rect_calib, video_info=video_info)
                 results.append(dict(output=str(finals[index - 1]), **meta))
+            output.mkdir(parents=True, exist_ok=False)
             for stage, final in zip(stages, finals):
                 shutil.move(str(stage), str(final))
             stages = []

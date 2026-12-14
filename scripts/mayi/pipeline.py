@@ -234,6 +234,10 @@ def process_episode(uri, args, client, report):
         print(f"{name}: convert", flush=True)
         log = report / (name + "_convert.log")
         try:
+            # Interrupted runs can leave an empty episode_* dir and block retry.
+            if converted.exists() and not segment_dirs(converted):
+                print(f"{name}: remove incomplete convert output {converted}", flush=True)
+                shutil.rmtree(converted, ignore_errors=True)
             if converted.exists():
                 raise ValueError(f"Incomplete convert output exists: {converted}")
             with log.open("a", encoding="utf-8") as stream:
@@ -243,6 +247,8 @@ def process_episode(uri, args, client, report):
                 raise ValueError(f"Convert produced no complete segments: {name}")
             mark_done("convert", segments=[path.name for path in segments])
         except Exception as error:
+            if converted.exists() and not segment_dirs(converted):
+                shutil.rmtree(converted, ignore_errors=True)
             mark_failed("convert", error, log)
             return record
 
