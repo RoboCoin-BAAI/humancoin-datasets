@@ -164,6 +164,14 @@ def encode_rectified(source, target, selected, maps, input_size, size, fps, ffmp
         capture.release()
 
 
+def longest_continuous_segment(timestamps, fps):
+    cuts = np.flatnonzero(np.diff(timestamps) > 1.5e9 / fps) + 1
+    boundaries = [0, *cuts, len(timestamps)]
+    start, end = max(zip(boundaries, boundaries[1:]),
+                     key=lambda bounds: timestamps[bounds[1] - 1] - timestamps[bounds[0]])
+    return timestamps[start:end], len(cuts)
+
+
 def convert(source, output, ffmpeg):
     source, output = source.resolve(), output.resolve()
     if output.exists():
@@ -181,8 +189,13 @@ def convert(source, output, ffmpeg):
     timestamps = sorted(set.intersection(*({stamp for stamp, _ in stream} for stream in streams)))
     if not timestamps:
         raise ValueError("No frames share a capture timestamp across the stereo pair")
-    if len(timestamps) > 1 and np.max(np.diff(timestamps)) > 1.5e9 / fps:
-        raise ValueError("Matched stereo frames have gaps incompatible with nominal FPS")
+    original = timestamps
+    timestamps, gap_count = longest_continuous_segment(original, fps)
+    crop = (timestamps[0], timestamps[-1]) if gap_count else None
+    if crop:
+        print(f"Found {gap_count} camera gaps; retained {len(timestamps)}/{len(original)} frames "
+              f"from {(crop[0]-original[0])/1e9:.3f}s to {(crop[1]-original[0])/1e9:.3f}s",
+              flush=True)
     paired = set(timestamps)
     count = len(timestamps)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -224,12 +237,15 @@ def convert(source, output, ffmpeg):
         pq.write_table(pa.table(dict(common, frame_index=indices, index=indices,
                                     task_index=common["episode_index"])), data / "master_index.parquet")
         signal_features, signal_stats = export_sensors(
-            recording, data, timestamps)
+            recording, data, timestamps, crop=crop)
         features.update(signal_features)
         info = layout.create_empty_dataset_info(fps, {**features, **layout.DEFAULT_FEATURES},
                                                  master_feature=FEATURES[0], robot_type="ego")
         info.update(total_episodes=1, total_frames=count, total_tasks=1, total_videos=len(FEATURES),
                     splits={"train": "0:1"}, codebase_version="v2.1")
+        if crop:
+            info["capture_crop"] = dict(start_ns=crop[0], end_ns=crop[1],
+                                        original_frames=len(original), gap_count=gap_count)
         write_json(stage / "meta/info.json", info)
         for name, row in (("episodes", dict(episode_index=0, tasks=[task], length=count)),
                           ("tasks", dict(task_index=0, task=task)),
