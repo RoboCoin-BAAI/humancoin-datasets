@@ -176,11 +176,14 @@ def clip_sbs_half(ffmpeg: str, source: Path, start_s: float, end_s: float, outpu
     output.parent.mkdir(parents=True, exist_ok=True)
     duration = max(0.001, float(end_s) - float(start_s))
     x0 = 0 if side == "left" else int(width)
+    # veryfast + capped threads: 8 parallel converts were near-idle on a 128-core
+    # box because default libx264 medium spawned huge thread pools per job.
     command = [
         ffmpeg, "-y", "-ss", f"{float(start_s):.6f}", "-i", str(source),
         "-t", f"{duration:.6f}",
         "-vf", f"crop={int(width)}:{int(height)}:{x0}:0",
-        "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+        "-an", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
+        "-pix_fmt", "yuv420p", "-crf", "18",
         str(output),
     ]
     completed = subprocess.run(command, capture_output=True, text=True)
