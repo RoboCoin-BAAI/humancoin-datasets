@@ -34,7 +34,7 @@ from humancoin_datasets.download_data.BodenAI.run import download_session, sessi
 from humancoin_datasets.upload_data.bodenai.final_batches import from_records, publish
 from humancoin_datasets.upload_data.bodenai.tasks import sync_task
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.mayi.run import plan as upload_plan
+from humancoin_datasets.upload_data.bodenai.run import plan as upload_plan
 
 STAGES = ("download", "convert", "load", "annotate", "upload")
 VIDEO = Path("videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4")

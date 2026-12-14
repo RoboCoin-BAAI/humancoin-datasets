@@ -68,15 +68,23 @@ def publish(rows, batch, destination, directory, client, csv_folder="final_batch
     pairs = sorted(set((prefix(source), prefix(target)) for source, target in rows if source and target))
     if not pairs:
         raise ValueError("No successfully uploaded datasets available for final CSV")
-    targets = [target for _, target in pairs]
-    if len(set(targets)) != len(targets):
-        raise ValueError("Conflicting final path mappings")
+    # Same-task BodenAI sessions used to share Mayi-style leaves and overwrite on
+    # KS3. Prefer the last source for each destination so the CSV still publishes
+    # (matching overwrite semantics) instead of failing the whole batch.
     by_target = {}
+    conflicts = 0
     for source, target in pairs:
         previous = by_target.get(target)
         if previous is not None and previous != source:
-            raise ValueError(f"Final path maps to multiple sources: {target}")
+            conflicts += 1
         by_target[target] = source
+    if conflicts:
+        print(
+            f"WARNING: {conflicts} conflicting final paths; "
+            "keeping last source per destination",
+            flush=True,
+        )
+    pairs = sorted((source, target) for target, source in by_target.items())
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (batch + ".csv")
