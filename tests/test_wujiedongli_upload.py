@@ -54,7 +54,8 @@ def test_upload_requires_flat_episode_directories(batch):
         run.plan(batch, run.DESTINATION)
 
 
-def test_verified_upload_publishes_a_gpu_mapping_for_split_tasks(batch, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_verified_upload_publishes_a_gpu_mapping_for_split_tasks(batch, monkeypatch, partial):
     checked, uploaded, objects = [], [], {}
 
     def check(sample, repo_id, info, mode):
@@ -64,11 +65,13 @@ def test_verified_upload_publishes_a_gpu_mapping_for_split_tasks(batch, monkeypa
     class Client:
         def upload_directory(self, sample, target, *, recursive_copy, exclude):
             assert sample == checked[-1] and recursive_copy and exclude == ("annotation/argus",)
+            if partial and len(checked) == 2:
+                raise RuntimeError("Upload verification failed")
             uploaded.append(target)
             return {"files": 2}
 
         def copy(self, source, target):
-            assert len(uploaded) == 3
+            assert len(checked) == 3
             if source.startswith("ks3://"):
                 Path(target).write_bytes(objects[source])
             else:
@@ -76,9 +79,10 @@ def test_verified_upload_publishes_a_gpu_mapping_for_split_tasks(batch, monkeypa
 
     monkeypatch.setattr(run, "KS3", lambda *args: Client())
     monkeypatch.setattr(run, "validate_dataset_load", check)
-    assert run.main(["--batch-dir", str(batch)]) == 0
+    assert run.main(["--batch-dir", str(batch)]) == int(partial)
     csv = batch.parent / "final_batch_csv" / (batch.name + ".csv")
     assert objects == {run.DESTINATION + "final_batch_csv/" + csv.name: csv.read_bytes()}
     rows = read_mapping(csv, run.DESTINATION)
-    assert [row["original_path"] for row in rows] == [run.SOURCE + task for task in ("task-129/", "task-129/", "task-130/")]
+    tasks = ["task-129/"] * (1 if partial else 2) + ["task-130/"]
+    assert [row["original_path"] for row in rows] == [run.SOURCE + task for task in tasks]
     assert [row["final_path"] for row in rows] == uploaded

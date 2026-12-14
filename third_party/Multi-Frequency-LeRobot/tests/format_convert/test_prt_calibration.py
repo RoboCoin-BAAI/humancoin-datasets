@@ -1,8 +1,68 @@
+import json
+
 import numpy as np
+import pyarrow.parquet as pq
 import pytest
 import yaml
 
 from format_convert.prt import convert_prt as converter
+
+
+def write_sensor_chunk(tmp_path, times):
+    (tmp_path / "imu").mkdir(exist_ok=True)
+    (tmp_path / "slam").mkdir(exist_ok=True)
+    (tmp_path / "hand_tracking").mkdir(exist_ok=True)
+    (tmp_path / "chunk_timestamps.json").write_text(
+        '{"start_timestamp_xrtime": 100, "end_timestamp_xrtime": 200}', encoding="utf-8")
+    columns = ("ax", "ay", "az", "gx", "gy", "gz")
+    (tmp_path / "imu/imu_data.jsonl").write_text("".join(
+        json.dumps({"t": time, **{column: float(index) for index, column in enumerate(columns)}}) + "\n"
+        for time in times), encoding="utf-8")
+    pose = ("px", "py", "pz", "qx", "qy", "qz", "qw")
+    (tmp_path / "slam/poses.jsonl").write_text("".join(
+        json.dumps({"t": time, **{column: float(index) for index, column in enumerate(pose)}}) + "\n"
+        for time in times), encoding="utf-8")
+    (tmp_path / "hand_tracking/hand_keypoints.jsonl").write_text("".join(
+        json.dumps({"t": time, "left": {"detected": False, "keypoints": []},
+                    "right": {"detected": False, "keypoints": []}}) + "\n"
+        for time in times), encoding="utf-8")
+
+
+def test_sensors_are_clipped_to_the_video_time_range(tmp_path):
+    write_sensor_chunk(tmp_path, [90_000, 119_000, 120_000, 150_000, 180_000, 181_000])
+
+    features, stats = converter.write_sensors(tmp_path, tmp_path / "stage", 120_000_000, 180_000_000)
+
+    path = tmp_path / "stage" / converter.layout.DEFAULT_DATA_PATH.format(
+        **converter.EPISODE, feature_key="observation.imu")
+    table = pq.read_table(path)
+    assert table["timestamp"].to_pylist() == [0.0, 0.03, 0.06]
+    assert stats["observation.imu"]["count"] == [3]
+    assert features["observation.imu"]["fps"] == pytest.approx(33.333333333333336)
+
+
+def test_sensors_still_reject_non_increasing_or_disjoint_times(tmp_path):
+    write_sensor_chunk(tmp_path, [120_000, 120_000, 150_000])
+    with pytest.raises(ValueError, match="non-increasing"):
+        converter.write_sensors(tmp_path, tmp_path / "first", 120_000_000, 180_000_000)
+
+    write_sensor_chunk(tmp_path, [90_000, 100_000, 110_000])
+    with pytest.raises(ValueError, match="inside video range"):
+        converter.write_sensors(tmp_path, tmp_path / "second", 120_000_000, 180_000_000)
+
+
+def test_source_audio_is_kept_as_aac_bytes(tmp_path):
+    source = tmp_path / "audio/audio.aac"
+    source.parent.mkdir()
+    source.write_bytes(b"original-aac-bytes")
+
+    converter.write_audio(tmp_path, tmp_path / "stage")
+
+    assert (tmp_path / "stage" / converter.AUDIO_PATH).read_bytes() == b"original-aac-bytes"
+    (tmp_path / "stage" / converter.AUDIO_PATH).unlink()
+    source.unlink()
+    with pytest.raises(ValueError, match="source audio"):
+        converter.write_audio(tmp_path, tmp_path / "empty")
 
 
 @pytest.fixture
@@ -25,6 +85,18 @@ def test_common_crop_preserves_center_and_excludes_blocked_corners():
     left, top, right, bottom = converter.common_rectified_crop(valid)
 
     assert (left, top, right, bottom) == (11, 8, 69, 52)
+    assert valid[top:bottom, left:right].all()
+
+
+def test_fixed_crop_shifts_down_and_stays_within_the_image():
+    valid = np.ones((60, 80), dtype=bool)
+    valid[:10, :] = False
+    valid[:, :8] = False
+    valid[:, -8:] = False
+    centered = converter.common_rectified_crop(valid)
+    left, top, right, bottom = converter.common_rectified_crop(valid, 12)
+
+    assert bottom == 60 > centered[3]
     assert valid[top:bottom, left:right].all()
 
 

@@ -234,6 +234,50 @@ def attach_calibration(chunk, source, device, digest, source_uris):
     })
 
 
+def prepare_calibrations(sources, output, client):
+    """Archive the calibration XML required by each source chunk."""
+    output = Path(output).expanduser().resolve()
+    raw_root = output.parent
+    archive = (raw_root.parent if raw_root.name == "raw" else raw_root) / "calibration_archive"
+    available = calibration_index(client)
+    prepared = {}
+    for source in sources:
+        if not CHUNK_PATH.fullmatch(source):
+            raise ValueError(f"Expected a PRT chunk directory: {source}")
+        device = source[len(SOURCE):].split("/", 2)[1]
+        matches = available.get(device, [])
+        if not matches:
+            raise ValueError(f"No calibration XML found for device {device}")
+        if len({(item["size"], item["etag"]) for item in matches}) != 1:
+            raise ValueError(f"Conflicting calibration XML files for device {device}")
+        if device not in prepared:
+            prepared[device] = {
+                "path": archive_calibration(client, matches[0], archive / device),
+                "source_uris": [match["uri"] for match in matches],
+            }
+    return prepared
+
+
+def download_chunk(source, output, tool, config, jobs, calibration):
+    """Download and verify one chunk without downloading the rest of its batch."""
+    if not CHUNK_PATH.fullmatch(source):
+        raise ValueError(f"Expected a PRT chunk directory: {source}")
+    output = Path(output).expanduser().resolve()
+    relative = source[len(SOURCE):].rstrip("/")
+    date, device, session, _chunk = relative.split("/")
+    parent = output / date / device / session
+    if not parent.resolve().is_relative_to(output):
+        raise ValueError("Download destination escapes the batch directory")
+    result = PRTDownloader(parent, tool, config, jobs).download(source)
+    for stream in VIDEO_STREAMS:
+        if not any((result.path / stream).glob("*.mp4")):
+            raise ValueError(f"Missing color video stream: {stream}")
+    target = calibration["path"]
+    attach_calibration(result.path, source, device, target.stem, calibration["source_uris"])
+    print(f"Downloaded {result.path}; calibration: {target}", flush=True)
+    return result.path
+
+
 def download_batch(sources, output, tool, config, jobs):
     output = Path(output).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -290,6 +334,15 @@ def download_batch(sources, output, tool, config, jobs):
     return int(failed > 0)
 
 
+def fetch_batch(client, batch, path):
+    uri = f"{SOURCE}batch_csv/{batch}.csv"
+    client.copy(uri, str(path))
+    matches = [item for item in client.objects(uri) if item["uri"] == uri]
+    if len(matches) != 1 or matches[0]["size"] != path.stat().st_size:
+        raise RuntimeError("Downloaded CSV size verification failed")
+    return read_chunks(path)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     batch = parser.add_mutually_exclusive_group(required=True)
@@ -314,14 +367,9 @@ def main(argv=None):
         else:
             name = args.batch_id
             batch_csv = Path(directory) / (name + ".csv")
-            uri = SOURCE + "batch_csv/" + batch_csv.name
-            client = KS3(tool, config)
-            client.copy(uri, str(batch_csv))
-            matches = [item for item in client.objects(uri) if item["uri"] == uri]
-            if len(matches) != 1 or matches[0]["size"] != batch_csv.stat().st_size:
-                raise RuntimeError("Downloaded CSV size verification failed")
         try:
-            sources = read_chunks(batch_csv)
+            sources = (read_chunks(batch_csv) if args.batch_csv
+                       else fetch_batch(KS3(tool, config), name, batch_csv))
         except (OSError, UnicodeError, csv.Error, ValueError) as error:
             parser.error(str(error))
 

@@ -29,6 +29,9 @@ layout = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(layout)
 EPISODE = dict(episode_chunk=0, episode_index=0)
 CAMERAS = {side: image_feature(f"head_{side}_rectified") for side in ("left", "right")}
+AUDIO_KEY = "observation.headband_microphone"
+AUDIO_PATH = f"audios/chunk-000/{AUDIO_KEY}/episode_000000.aac"
+DEFAULT_CROP_SHIFT_Y = 180
 
 
 def write_json(path, value):
@@ -137,20 +140,23 @@ def recorded_field_of_view(path, count):
     return cv2.erode((~occluded).astype(np.uint8), np.ones((17, 17), dtype=np.uint8))
 
 
-def common_rectified_crop(valid):
-    """Find the largest centered, even-sized crop at the source aspect ratio."""
+def common_rectified_crop(valid, crop_shift_y=0):
+    """Find the largest valid crop at the source aspect ratio around a shifted center."""
     height, width = valid.shape
+    if not 0 <= crop_shift_y < (height + 1) // 2:
+        raise ValueError("Crop center shift must be nonnegative and less than half the image height")
     invalid = cv2.integral((~valid).astype(np.uint8), sdepth=cv2.CV_32S)
     for crop_height in range(height - height % 2, 1, -2):
         crop_width = min(width - width % 2, max(2, 2 * round(crop_height * width / height / 2)))
-        left, top = (width - crop_width) // 2, (height - crop_height) // 2
+        left = (width - crop_width) // 2
+        top = min(height - crop_height, (height - crop_height) // 2 + crop_shift_y)
         right, bottom = left + crop_width, top + crop_height
         if invalid[bottom, right] + invalid[top, left] == invalid[top, right] + invalid[bottom, left]:
             return left, top, right, bottom
     raise ValueError("No common valid rectified stereo crop")
 
 
-def stereo_geometry(cameras, source_masks):
+def stereo_geometry(cameras, source_masks, crop_shift_y=0):
     k1, d1, left_r, left_t, size, _ = cameras[0]
     k2, d2, right_r, right_t, _, _ = cameras[1]
     # Rig maps the common reference into each camera; verified on source stereo images.
@@ -176,7 +182,7 @@ def stereo_geometry(cameras, source_masks):
         if radius_limit is not None:
             radius_squared = ((x - k[0, 2]) / k[0, 0]) ** 2 + ((y - k[1, 2]) / k[1, 1]) ** 2
             valid &= radius_squared <= radius_limit ** 2
-    left, top, right, bottom = common_rectified_crop(valid)
+    left, top, right, bottom = common_rectified_crop(valid, crop_shift_y)
     for projection in (p1, p2):
         projection[:2, 2] -= [left, top]
     q[:2, 3] += [left, top]
@@ -374,10 +380,19 @@ def write_parquet(stage, key, seconds, values=None, names=()):
     pq.write_table(pa.table(table), path, compression="snappy")
 
 
-def write_sensors(chunk, stage, origin, last, preview):
+def write_audio(chunk, stage):
+    """Keep the supplier AAC bytes unchanged; HumanCOIN audio features require WAV."""
+    source, target = chunk / "audio/audio.aac", stage / AUDIO_PATH
+    if source.is_symlink() or not source.is_file() or source.stat().st_size <= 0:
+        raise ValueError(f"Missing or invalid source audio: {source}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+    if target.is_symlink() or target.stat().st_size != source.stat().st_size:
+        raise RuntimeError(f"Incomplete audio copy: {target}")
+
+
+def write_sensors(chunk, stage, origin, last):
     features, stats = {}, {}
-    chunk_info = json.loads((chunk / "chunk_timestamps.json").read_text())
-    clock_start, clock_end = (chunk_info[name] * 1000 for name in ("start_timestamp_xrtime", "end_timestamp_xrtime"))
     sources = {
         "imu/imu_data.jsonl": (MOTION_FEATURES["imu"], ["ax", "ay", "az", "gx", "gy", "gz"],
                                 ["ax", "ay", "az", "gx", "gy", "gz"]),
@@ -389,14 +404,12 @@ def write_sensors(chunk, stage, origin, last, preview):
         if not times:
             raise ValueError(f"No usable source samples: {key}")
         times, values = np.asarray(times, dtype=np.int64), np.asarray(values, dtype=np.float32)
-        if (np.any(np.diff(times) <= 0) or not np.isfinite(values).all()
-                or times[0] < clock_start or times[-1] > clock_end):
+        if np.any(np.diff(times) <= 0) or not np.isfinite(values).all():
             raise ValueError(f"Invalid or non-increasing source samples: {key}")
-        if preview:
-            keep = (times >= origin) & (times <= last)
-            times, values = times[keep], values[keep]
+        keep = (times >= origin) & (times <= last)
+        times, values = times[keep], values[keep]
         if not len(times):
-            raise ValueError(f"No sensor samples inside preview range: {key}")
+            raise ValueError(f"No sensor samples inside video range: {key}")
         seconds = (times - origin) / 1e9
         features[key] = dict(dtype="float32", shape=[len(names)], names=names,
                              fps=float((len(times) - 1) / (seconds[-1] - seconds[0])) if len(times) > 1 else 0.,
@@ -432,7 +445,8 @@ def write_sensors(chunk, stage, origin, last, preview):
     return features, stats
 
 
-def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None):
+def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None,
+            crop_shift_y=DEFAULT_CROP_SHIFT_Y):
     chunk, output = Path(chunk).resolve(), Path(output).expanduser().absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Refusing to overwrite: {output}")
@@ -453,7 +467,7 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
             or times[-1] > chunk_info["end_timestamp_xrtime"] * 1000):
         raise ValueError("MP4 nanosecond capture times are outside the chunk microsecond clock range")
     source_masks = [recorded_field_of_view(path, len(timing[0][0])) for path in paths]
-    params, maps = stereo_geometry(cameras, source_masks)
+    params, maps = stereo_geometry(cameras, source_masks, crop_shift_y)
     params.update(calibration_device_id=device, calibration_sha256=calibration_digest)
     verify_stereo(paths, cameras, params, len(times))
     origin, last = int(times[0]), int(times[-1])
@@ -465,7 +479,8 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
         directory = stage / "calibrations"
         camchain = write_camera_calibration(directory, params, source_imucam)
         (directory / "rectify_params.yaml").write_text(yaml.safe_dump(params, sort_keys=False), encoding="utf-8")
-        features, stats = write_sensors(chunk, stage, origin, last, max_frames is not None)
+        write_audio(chunk, stage)
+        features, stats = write_sensors(chunk, stage, origin, last)
         for i, (side, path, remap) in enumerate(zip(CAMERAS, paths, maps)):
             key = CAMERAS[side]
             relative = layout.DEFAULT_VIDEO_PATH.format(**EPISODE, video_key=key)
@@ -508,6 +523,8 @@ def main(argv=None):
     parser.add_argument("--fps", type=float, default=30., help="Nominal output video playback FPS")
     parser.add_argument("--task", default="", help="Task text, otherwise empty until annotation")
     parser.add_argument("--max-frames", type=int, help="Preview only: convert the first N frames")
+    parser.add_argument("--crop-shift-y", type=int, default=DEFAULT_CROP_SHIFT_Y,
+                        help="Shift the crop center down in rectified pixels (default: %(default)s; 0 = centered)")
     args = parser.parse_args(argv)
     ffmpeg = shutil.which(args.ffmpeg)
     if not ffmpeg:
@@ -528,7 +545,8 @@ def main(argv=None):
     for chunk in chunks:
         target = output if single else output / chunk.relative_to(source)
         try:
-            result = convert(chunk, target, ffmpeg=ffmpeg, fps=args.fps, task=args.task, max_frames=args.max_frames)
+            result = convert(chunk, target, ffmpeg=ffmpeg, fps=args.fps, task=args.task,
+                             max_frames=args.max_frames, crop_shift_y=args.crop_shift_y)
         except Exception as error:
             print(f"Failed {chunk}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             failed += 1

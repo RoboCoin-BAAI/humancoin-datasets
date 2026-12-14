@@ -10,8 +10,10 @@ from scripts.wujiedongli import pipeline
 from format_convert.wujiedongli import convert_wujiedongli as converter
 
 
-@pytest.mark.parametrize("failure", [None, "load", "annotation", "upload"])
-def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(("failure", "resume"), [
+    (None, False), ("load", False), ("annotation", False), ("upload", False), ("all", False), ("upload", True), (None, True),
+])
+def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeypatch, failure, resume):
     batch = "batch_0000002"
     args = SimpleNamespace(raw_root=tmp_path / "raw", output_root=tmp_path / "output",
                            report_root=tmp_path / "report", ffmpeg="ffmpeg", model="qwen3.7-plus", sample_fps=1,
@@ -21,6 +23,11 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
     raw = args.raw_root / batch / "episodes/task-129"
     converted = args.output_root / batch
     first_episode = converted / "task-129-episode_000000"
+    existing = run.DESTINATION + (
+        "l1_study_room_organize_task_1920x1080_30fps_2views/l1_study_room_organize_desk_task-129_episode_000000/"
+    )
+    published = {first_episode.name: {existing: {}}} if resume else {}
+    processed_indices = [1] if resume else [0, 1]
     objects = {}
     loaded, annotated, uploaded = [], [], []
     rows = [{"episode_index": index, "length": 2} for index in range(2)]
@@ -39,8 +46,8 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
 
     def convert_episode(source, sample, info, row, stats, tasks, *, ffmpeg):
         index = row["episode_index"]
-        assert source == raw and sample.parent == converted and len(uploaded) == index
-        assert downloaded == metadata.union(*media[:index + 1])
+        assert source == raw and sample.parent == converted and processed_indices[len(uploaded)] == index
+        assert downloaded == metadata.union(*(media[i] for i in processed_indices if i <= index))
         features = {key: dict(dtype="video", shape=[1080, 1920, 3], fps=30) for key in run.STEREO_KEYS}
         write(sample / "meta/info.json", dict(codebase_version="v2.1", total_episodes=1, features=features))
         write(sample / "meta/episodes.jsonl", dict(episode_index=0))
@@ -74,23 +81,23 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
 
         def download(self, item, target):
             relative = item["source_uri"].removeprefix(source)
-            assert relative in metadata | media[len(uploaded)]
+            assert relative in metadata | media[processed_indices[len(uploaded)]]
             assert relative not in downloaded
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"x")
             downloaded.add(relative)
 
         def upload_directory(self, sample, target, **kwargs):
-            assert raw.is_dir() and first_episode.is_dir()
+            assert raw.is_dir() and first_episode.is_dir() == (not resume)
             assert sample == annotated[-1]
-            if failure == "upload" and sample != first_episode:
+            if failure == "all" or (failure == "upload" and sample != first_episode):
                 raise RuntimeError("KS3 upload verification failed")
             uploaded.append(sample)
             sizes = pipeline.file_sizes(sample)
             return {"files": len(sizes), "file_sizes": sizes}
 
         def copy(self, source, target):
-            assert raw.is_dir() and first_episode.is_dir()
+            assert raw.is_dir() and first_episode.is_dir() == (not resume)
             if source.startswith("ks3://"):
                 Path(target).write_bytes(objects[source])
             else:
@@ -100,20 +107,31 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
     monkeypatch.setattr(converter, "episode_files", lambda info, row: sorted(media[row["episode_index"]]))
     monkeypatch.setattr(converter, "convert_downloaded_episode", convert_episode)
     monkeypatch.setattr(pipeline, "run_logged_command", stage)
+    if resume:
+        def reuse(sample, candidates, info, row, downloads, args):
+            assert sample == first_episode and candidates == published[sample.name]
+            assert row["episode_index"] == 0 and downloaded == metadata
+            return existing
+
+        monkeypatch.setattr(pipeline, "reuse_published_episode", reuse)
     def unexpected_load(*args, **kwargs):
         pytest.fail("The pipeline should load converted episodes once before annotation")
 
     monkeypatch.setattr(run, "validate_dataset_load", unexpected_load)
+    csv_path = args.output_root / "final_batch_csv" / f"{batch}.csv"
     if failure:
-        with pytest.raises(RuntimeError, match="batch CSV was not published"):
-            pipeline.run_batch(batch, [source], args, Client())
-        assert raw.is_dir() and first_episode.is_dir() and not objects
-        assert uploaded == [first_episode]
+        with pytest.raises(RuntimeError, match="1 of 1 tasks failed"):
+            pipeline.run_batch(batch, [source], args, Client(), published)
+        assert raw.is_dir() and first_episode.is_dir() == (not resume)
+        if failure == "all":
+            assert not objects and not csv_path.exists()
+            return
+        assert [row["final_path"] for row in read_mapping(csv_path, args.destination)] == [existing]
+        assert objects == {args.destination + f"final_batch_csv/{batch}.csv": csv_path.read_bytes()}
         return
 
-    pipeline.run_batch(batch, [source], args, Client())
+    pipeline.run_batch(batch, [source], args, Client(), published)
     assert not raw.exists() and not list(converted.glob("task-*"))
-    csv_path = args.output_root / "final_batch_csv" / f"{batch}.csv"
     rows = read_mapping(csv_path, args.destination)
     assert [row["original_path"] for row in rows] == [source, source]
     assert {row["local_name"] for row in rows} == {

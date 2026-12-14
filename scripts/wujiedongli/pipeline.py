@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import fcntl
 import math
 from pathlib import Path
+import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
@@ -51,13 +52,71 @@ def batch_sources(batch, local_csv, client):
     return sources
 
 
-def process_task(source, raw_batch, output, report, args, client):
+def published_episodes(destination, client):
+    pattern = re.compile(r"([^/]+/l1_[^/]+_(task-\d+)_(episode_\d{6,})/)(.+)")
+    episodes = {}
+    for item in client.objects(destination):
+        uri = item["uri"]
+        if not uri.startswith(destination) or uri.endswith("/") or item["size"] <= 0:
+            continue
+        match = pattern.fullmatch(uri[len(destination):])
+        if match:
+            folder, task, episode, path = match.groups()
+            candidates = episodes.setdefault(f"{task}-{episode}", {})
+            candidates.setdefault(destination + folder, {})[path] = item
+    return episodes
+
+
+def reuse_published_episode(target, candidates, source_info, row, downloads, args):
+    from format_convert.wujiedongli import convert_wujiedongli as converter
+
+    index = converter.OUTPUT_EPISODE
+    video_path = converter.layout.DEFAULT_VIDEO_PATH
+    data_path = converter.layout.DEFAULT_DATA_PATH
+    _, left, right, depth, _ = converter.episode_files(source_info, row)
+    remote_videos = {
+        video_path.format(**index, video_key=key): path
+        for key, path in ((converter.LEFT, left), (converter.RIGHT, right), (converter.DEPTH, depth))
+    }
+    required = {
+        *remote_videos, ANNOTATION, converter.CAMCHAIN_PATH, converter.DATASET_MANIFEST,
+        converter.SOURCE_CALIBRATION_PATH, "meta/info.json", "meta/episodes.jsonl",
+        "meta/episodes_stats.jsonl", "meta/tasks.jsonl",
+        converter.layout.DEFAULT_INDEX_PATH.format(**index),
+        *(data_path.format(**index, feature_key=key)
+          for key in (*converter.CAMERA_CLOCKS, *converter.MOTIONS, converter.IMU)),
+    }
+    calibration = source_info["source_episode_metadata"][str(row["episode_index"])]["camera_calibration"]
+    stereo = calibration["ego_std"]["common_calibration"]
+    if all("T_cam_imu" in stereo[camera] for camera in ("cam0", "cam1")):
+        required.add(converter.IMUCAM_PATH)
+    matches = []
+    for uri, objects in candidates.items():
+        if not required <= objects.keys() or any(
+                objects[key]["size"] != downloads.objects[path]["size"] for key, path in remote_videos.items()):
+            continue
+        with TemporaryDirectory() as temporary:
+            sample = Path(temporary) / target.name
+            for relative in ("meta/info.json", "meta/episodes.jsonl", ANNOTATION, converter.DATASET_MANIFEST):
+                item = objects[relative]
+                downloads.client.download(dict(item, source_uri=item["uri"]), sample / relative)
+            _, _, expected, info, _ = plan_episode(sample, args.destination)
+            metadata = read_metadata(sample / "meta/episodes.jsonl")
+            manifest = read_metadata(sample / converter.DATASET_MANIFEST)
+            if (uri == expected and info.get("total_frames") == metadata.get("length") == row["length"]
+                    and info.get("fps") == source_info["fps"] and manifest.get("dataset_name") == downloads.directory.name):
+                matches.append(uri)
+    if len(matches) > 1:
+        raise ValueError(f"Multiple complete KS3 versions for {target.name}: {', '.join(matches)}")
+    return next(iter(matches), None)
+
+
+def process_task(source, raw_batch, output, report, args, client, published, uploaded):
     from format_convert.wujiedongli import convert_wujiedongli as converter
 
     task = source.rstrip("/").rsplit("/", 1)[-1]
     raw = raw_batch / task
     downloads = EpisodeDownloads(source, raw, client)
-    uploaded = {}
 
     def process_episode(episode):
         print(f"{episode.name}: checking HumanCoin load", flush=True)
@@ -81,13 +140,20 @@ def process_task(source, raw_batch, output, report, args, client):
         if set(output.glob(f"{task}-episode_*")) - set(targets):
             raise ValueError(f"Unexpected converted episodes for {task}: {output}")
         for row, target in zip(episodes, targets):
+            candidates = published.get(target.name)
+            if candidates and not target.exists():
+                uri = reuse_published_episode(target, candidates, info, row, downloads, args)
+                if uri:
+                    uploaded[target] = (uri, None)
+                    print(f"{target.name}: reusing verified KS3 episode at {uri}", flush=True)
+                    continue
+                print(f"{target.name}: KS3 copy incomplete or mismatched, processing source", flush=True)
             print(f"{target.name}: downloading source objects", flush=True)
             downloads.download(converter.episode_files(info, row), pool)
             if not converter.reuse_episode(target, row["length"]):
                 converter.convert_downloaded_episode(raw, target, info, row, stats, tasks, ffmpeg=ffmpeg)
             process_episode(target)
         downloads.save_receipt()
-    return uploaded
 
 
 def cleanup_batch(sources, raw, receipts):
@@ -112,7 +178,7 @@ def cleanup_batch(sources, raw, receipts):
         shutil.rmtree(task)
 
 
-def run_batch(batch, sources, args, client):
+def run_batch(batch, sources, args, client, published=None):
     raw, output, report = (root / batch for root in (args.raw_root, args.output_root, args.report_root))
     if any(path.resolve() != path for path in (raw, output, report)):
         raise ValueError(f"Unsafe batch directory: {batch}")
@@ -133,24 +199,30 @@ def run_batch(batch, sources, args, client):
         episode_raw = raw / "episodes"
         rows, receipts, failures = [], [], 0
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            pending = {pool.submit(process_task, source, episode_raw, output, report, args, client): source
-                       for source in sources}
+            pending = {}
+            for source in sources:
+                # Keep verified episodes even if a later episode in this task fails.
+                uploaded = {}
+                future = pool.submit(process_task, source, episode_raw, output, report, args, client,
+                                     published or {}, uploaded)
+                pending[future] = source, uploaded
             for future in as_completed(pending):
-                source = pending[future]
+                source, uploaded = pending[future]
                 try:
-                    uploaded = future.result()
+                    future.result()
                 except (OSError, ValueError, RuntimeError, KeyError) as error:
                     failures += 1
                     print(f"Failed {source}: {error}", file=sys.stderr, flush=True)
-                else:
-                    for episode, (target, receipt) in uploaded.items():
-                        rows.append((source, target))
+                for episode, (target, receipt) in uploaded.items():
+                    rows.append((source, target))
+                    if receipt is not None:
                         receipts.append((episode, receipt))
-        if failures:
-            raise RuntimeError(f"{failures} of {len(sources)} tasks failed; batch CSV was not published")
-        if {sample for sample, _ in receipts} != set(output.glob("task-*")):
+        if not failures and {sample for sample, _ in receipts} != set(output.glob("task-*")):
             raise ValueError(f"Converted episodes do not match the source batch: {output}")
-        publish(rows, batch, args.destination, args.output_root / "final_batch_csv", client)
+        if rows:
+            publish(rows, batch, args.destination, args.output_root / "final_batch_csv", client)
+        if failures:
+            raise RuntimeError(f"{failures} of {len(sources)} tasks failed; published {len(rows)} episodes")
         if args.delete_local:
             cleanup_batch(sources, episode_raw, receipts)
             print(f"{batch}: removed verified local task directories", flush=True)
@@ -179,6 +251,7 @@ def main(argv=None):
     parser.add_argument("--workers", type=int, default=1, help="Concurrent tasks within each batch")
     parser.add_argument("--jobs", type=int, default=8, help="Concurrent KS3 objects per episode, up to five")
     parser.add_argument("--dry-run", action="store_true", help="Preview task sources without processing them")
+    parser.add_argument("--resume-ks3", action="store_true", help="Reuse complete episodes already published to KS3")
     retention = parser.add_mutually_exclusive_group()
     retention.add_argument("--keep-local", dest="delete_local", action="store_false")
     retention.add_argument("--delete-local", action="store_true", help="Remove verified raw and converted tasks")
@@ -214,6 +287,13 @@ def main(argv=None):
         args.ks3_config = args.ks3_config.expanduser().resolve()
         client = KS3(args.ks3_tool, args.ks3_config)
 
+    try:
+        published = published_episodes(args.destination, client) if args.resume_ks3 and client is not None else {}
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f"Could not read existing KS3 episodes: {error}\n")
+    if args.resume_ks3 and client is not None:
+        print(f"Found {len(published)} episode IDs to verify at {args.destination}", flush=True)
+
     failed = False
     for batch in batches:
         try:
@@ -230,7 +310,7 @@ def main(argv=None):
                 for source in sources:
                     print(source, flush=True)
             else:
-                run_batch(batch, sources, args, client)
+                run_batch(batch, sources, args, client, published)
         except (OSError, RuntimeError, ValueError) as error:
             failed = True
             print(f"Failed {batch}: {error}", file=sys.stderr, flush=True)

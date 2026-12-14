@@ -104,9 +104,10 @@ def upload_batch(items, batch_id, destination, csv_directory, client):
             rows.append((source, target))
         except (OSError, ValueError, RuntimeError) as error:
             print(f"Upload failed for {sample}: {error}", file=sys.stderr, flush=True)
+    uri = publish(rows, batch_id, destination, csv_directory, client) if rows else None
     if len(rows) != len(items):
         raise RuntimeError(f"Uploaded {len(rows)} of {len(items)} episodes in {batch_id}")
-    return publish(rows, batch_id, destination, csv_directory, client)
+    return uri
 
 
 def main(argv=None):
