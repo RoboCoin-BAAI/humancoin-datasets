@@ -176,13 +176,15 @@ def clip_sbs_half(ffmpeg: str, source: Path, start_s: float, end_s: float, outpu
     output.parent.mkdir(parents=True, exist_ok=True)
     duration = max(0.001, float(end_s) - float(start_s))
     x0 = 0 if side == "left" else int(width)
-    # veryfast + capped threads: default medium spawned huge pools; with ~4
-    # parallel converts, 8 threads/job is a better fit on the job machines.
+    # SBS spatial crop cannot stream-copy; use ultrafast CPU encode.
+    # Prefer one/few convert workers so each ffmpeg can use many cores
+    # (matches local single-process convert speed much better than many
+    # weakly-threaded parallel encodes).
     command = [
         ffmpeg, "-y", "-ss", f"{float(start_s):.6f}", "-i", str(source),
         "-t", f"{duration:.6f}",
         "-vf", f"crop={int(width)}:{int(height)}:{x0}:0",
-        "-an", "-c:v", "libx264", "-preset", "veryfast", "-threads", "8",
+        "-an", "-c:v", "libx264", "-preset", "ultrafast",
         "-pix_fmt", "yuv420p", "-crf", "18",
         str(output),
     ]
