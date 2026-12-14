@@ -348,25 +348,51 @@ def main(argv=None):
     parser.add_argument("--report-root", type=Path, default=Path.home() / "data/mayi_pipeline")
     parser.add_argument("--source-cache", type=Path, default=Path.home() / "data/mayi/source",
                         help="Shared local mirror of the Mayi dataset root")
-    parser.add_argument("--ks3-tool", type=Path, default=Path.home() / ".config/ks3/ks3util")
-    parser.add_argument("--ks3-config", type=Path, default=Path.home() / ".config/ks3/config")
+    def first_existing(*candidates: Path) -> Path | None:
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return None
+
     def default_python():
-        candidates = (
+        found = first_existing(
             Path("/opt/ego/bin/python"),
             Path.home() / "anaconda3/envs/ego/bin/python",
             Path(sys.executable),
         )
-        for candidate in candidates:
-            if candidate.is_file():
-                return str(candidate)
-        return sys.executable
+        return str(found or sys.executable)
 
+    def default_ffmpeg():
+        found = first_existing(Path("/opt/ego/bin/ffmpeg"), Path("/usr/bin/ffmpeg"))
+        if found is not None:
+            return str(found)
+        which = shutil.which("ffmpeg")
+        return which or "/opt/ego/bin/ffmpeg"
+
+    def default_ks3_tool():
+        return first_existing(
+            Path("/opt/ks3/ks3util-2.18"),
+            Path.home() / ".config/ks3/ks3util",
+        ) or Path("/opt/ks3/ks3util-2.18")
+
+    def default_ks3_config():
+        return first_existing(
+            Path("/opt/ks3/ks3util-config-team"),
+            Path.home() / ".config/ks3/config",
+        ) or Path("/opt/ks3/ks3util-config-team")
+
+    parser.add_argument("--ks3-tool", type=Path, default=default_ks3_tool(),
+                        help="ks3util binary (prefers /opt/ks3 on job machines)")
+    parser.add_argument("--ks3-config", type=Path, default=default_ks3_config(),
+                        help="ks3util config (prefers /opt/ks3 on job machines)")
     parser.add_argument(
         "--python",
         default=default_python(),
         help="Python for convert/annotate subprocesses (prefers /opt/ego/bin/python)")
-
-    parser.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
+    parser.add_argument(
+        "--ffmpeg",
+        default=default_ffmpeg(),
+        help="ffmpeg binary (prefers /opt/ego/bin/ffmpeg on job machines)")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--jobs", type=int, default=8)
@@ -387,6 +413,25 @@ def main(argv=None):
         parser.error("jobs, workers, limit and sample-fps must be positive")
     for name in ("raw_root", "output_root", "report_root", "source_cache"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
+    args.ks3_tool = args.ks3_tool.expanduser()
+    args.ks3_config = args.ks3_config.expanduser()
+    args.ffmpeg = str(Path(args.ffmpeg).expanduser())
+    if not Path(args.ffmpeg).is_file():
+        parser.error(
+            f"ffmpeg not found: {args.ffmpeg} "
+            "(job machines use /opt/ego/bin/ffmpeg; do not pass /usr/bin/ffmpeg)")
+    if not args.ks3_tool.is_file():
+        parser.error(
+            f"ks3util not found: {args.ks3_tool} "
+            "(job machines use /opt/ks3/ks3util-2.18)")
+    if not args.ks3_config.is_file():
+        parser.error(
+            f"ks3 config not found: {args.ks3_config} "
+            "(job machines use /opt/ks3/ks3util-config-team)")
+    print(
+        f"Mayi tools: python={args.python} ffmpeg={args.ffmpeg} "
+        f"ks3-tool={args.ks3_tool} ks3-config={args.ks3_config}",
+        flush=True)
     args.source = prefix(args.source)
     args.destination = prefix(args.destination)
     args.dataset_source = prefix(args.dataset_source)
