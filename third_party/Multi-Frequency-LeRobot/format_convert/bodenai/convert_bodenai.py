@@ -17,7 +17,9 @@ HumanCOIN layout as Mayi:
 - ``observation.state.right_hand.joints_cam`` → ``observation.raw_hand_right_points``
 
 Long recordings are split like Mayi/aiou: 120 s segments, trailing piece
-shorter than 30 s appended to the previous segment.
+shorter than 30 s appended to the previous segment. Outer segment directories
+are named ``{session}_N`` (original BodenAI session id), not
+``episode_0000000_N``.
 """
 
 from __future__ import annotations
@@ -43,7 +45,6 @@ from format_convert.mayi.convert_mayi import (
     SEGMENT_S,
     TAIL_S,
     clip_video,
-    episode_name,
     segment_ranges,
     segment_time_span,
     write_feature_table,
@@ -568,8 +569,9 @@ def convert(source: Path, output: Path, ffmpeg: str = "ffmpeg",
         video_sources[source_key] = src
 
     source_session = source.name
-    name = episode_name(episode_index)
-    finals = [output / f"{name}_{index}" for index in range(1, len(ranges) + 1)]
+    # Outer segment dirs use the original BodenAI session name + 1-based index
+    # (not Mayi episode_0000000_N). Package-internal paths stay episode_000000.
+    finals = [output / f"{source_session}_{index}" for index in range(1, len(ranges) + 1)]
     stages = []
     results = []
     output.mkdir(parents=True, exist_ok=False)
@@ -577,7 +579,7 @@ def convert(source: Path, output: Path, ffmpeg: str = "ffmpeg",
         with tempfile.TemporaryDirectory(prefix="bodenai_convert_", dir=str(output.parent)) as temporary:
             temporary = Path(temporary)
             for index, (start, end) in enumerate(ranges, start=1):
-                stage = Path(tempfile.mkdtemp(prefix=f".{name}_{index}-", dir=temporary))
+                stage = Path(tempfile.mkdtemp(prefix=f".{source_session}_{index}-", dir=temporary))
                 stages.append(stage)
                 meta = write_segment(
                     stage, source=source, episode_index=episode_index, segment_index=index,
@@ -593,7 +595,7 @@ def convert(source: Path, output: Path, ffmpeg: str = "ffmpeg",
         shutil.rmtree(output, ignore_errors=True)
         raise
     return dict(source=str(source), session=source_session, episode_index=int(episode_index),
-                episode=name, segments=results)
+                episode=source_session, segments=results)
 
 
 def main(argv=None):
@@ -601,8 +603,8 @@ def main(argv=None):
     parser.add_argument("--source", type=Path, required=True,
                         help="Local BodenAI session root (meta/data/videos/raw)")
     parser.add_argument("--output-dir", type=Path, required=True,
-                        help="Destination episode container directory (must not exist); "
-                             "writes episode_XXXXXXX_N segments inside it")
+                        help="Destination session container directory (must not exist); "
+                             "writes {session}_N segments inside it")
     parser.add_argument("--episode-index", type=int, default=0,
                         help="Logical episode index used in output names (default: 0)")
     parser.add_argument("--ffmpeg", default="ffmpeg")

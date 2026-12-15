@@ -1,10 +1,9 @@
 """Upload a processed BodenAI batch grouped by area and common_task_name.
 
-Segment layout matches Mayi/HumanCOIN, so planning reuses the Mayi uploader
-with a BodenAI-specific leaf that includes the parent session id. Mayi episodes
-are already globally unique (`episode_XXXXXXX`); BodenAI segments are always
-`episode_0000000_N` under a session folder, so omitting the session id makes
-same-task uploads collide and overwrite each other.
+Keeps the Mayi-style group
+``l1_{area}_{common_task_name}_{WxH}_{fps}_{views}/`` and leaf prefix
+``l1_{area}_{taskname}_``, but the trailing id is the original BodenAI
+session segment name ``{session}_N`` (not ``episode_0000000_N``).
 Default publication root is under BodenAI/.
 """
 
@@ -12,13 +11,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
 import re
 
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.upload_data.bodenai.tasks import sync_task
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.mayi.run import plan as mayi_plan, sessions_in
 from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
 
 
@@ -28,23 +27,73 @@ SOURCE_PREFIX_DEFAULT = (
 DESTINATION_DEFAULT = (
     "ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/BodenAI/bodenai_humancoin/"
 )
-SESSION_NAME = re.compile(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*")
+LABEL = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+SESSION_SEGMENT = re.compile(r"[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*_[0-9]+")
+
+
+def _sort_key(path: Path):
+    return tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name))
+
+
+def sessions_in(batch):
+    """Yield segment directories: either the path itself or ``{session}_N`` children."""
+    batch = Path(batch).expanduser().resolve()
+    if (batch / "meta/info.json").is_file():
+        return [batch]
+    found = []
+    for path in sorted(batch.iterdir(), key=_sort_key):
+        if not path.is_dir() or not (path / "meta/info.json").is_file():
+            continue
+        if SESSION_SEGMENT.fullmatch(path.name):
+            found.append(path)
+    if not found:
+        raise ValueError(f"No BodenAI segment directories found: {batch}")
+    return found
 
 
 def plan(batch, destination):
-    """Mayi-style plan with ``{session_id}_{episode_name}`` leaf uniqueness."""
+    """Plan uploads with group + ``l1_{area}_{taskname}_{session}_N`` leaf."""
+    destination = prefix(destination)
     items = []
-    for item in mayi_plan(batch, destination):
-        local = Path(item["local"]).expanduser().resolve()
-        parent = local.parent.name
-        if not SESSION_NAME.fullmatch(parent):
-            raise ValueError(f"Unsafe BodenAI session directory name: {parent}")
-        dest = prefix(item["destination"]).rstrip("/")
-        group, leaf = dest.rsplit("/", 1)
-        if not leaf.endswith(local.name):
-            raise ValueError(f"Unexpected Mayi leaf for BodenAI segment: {leaf}")
-        new_leaf = leaf[: -len(local.name)] + parent + "_" + local.name
-        items.append(dict(item, destination=group + "/" + new_leaf + "/"))
+    for session in sessions_in(batch):
+        if session.is_symlink():
+            raise ValueError(f"Dataset must not be a symlink: {session}")
+        if not SESSION_SEGMENT.fullmatch(session.name):
+            raise ValueError(f"Invalid BodenAI segment name: {session.name}")
+        annotation = session / "annotation/episode_000000_structured.json"
+        labels = json.loads(annotation.read_text(encoding="utf-8"))
+        area = labels["scene_classification"]["area"]
+        task = labels["common_task_name"]
+        for value in (area, task):
+            if not isinstance(value, str) or not LABEL.fullmatch(value):
+                raise ValueError(f"Invalid area or common_task_name in {annotation}")
+        if not task.endswith("_task"):
+            raise ValueError(f"Expected a common_task_name ending in _task: {annotation}")
+        info = json.loads((session / "meta/info.json").read_text(encoding="utf-8"))
+        camera = info["features"]["observation.images.head_left_rectified"]
+        shape = camera.get("shape", [])
+        fps = camera.get("fps", info.get("fps"))
+        if (camera.get("dtype") != "video" or len(shape) != 3
+                or any(type(value) is not int or value <= 0 for value in shape[:2])
+                or type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0):
+            raise ValueError(f"Invalid rectified left video specification: {session}")
+        height, width = shape[:2]
+        views = sum(feature.get("dtype") == "video" for feature in info["features"].values())
+        name = labels.get("task_name")
+        if name is None:
+            name = "other_task"
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"Invalid task_name in {annotation}")
+        name = re.sub(r"[\s-]+", "_", name.strip().lower())
+        if not LABEL.fullmatch(name):
+            raise ValueError(f"Unsafe task_name for directory in {annotation}")
+        group = f"l1_{area}_{task}_{width}x{height}_{fps:g}fps_{views}views"
+        leaf = f"l1_{area}_{name}_{session.name}"
+        items.append(dict(
+            local=str(session),
+            destination=destination + group + "/" + leaf + "/",
+            info=info,
+        ))
     return items
 
 
@@ -75,7 +124,7 @@ def main(argv=None):
             "Could not infer batch id from --batch-dir; pass --batch-id 1 "
             "(or rename the batch directory to batch_0000001 / batch_00001).")
     batch = batch_name(inferred)
-    items = plan(args.batch_dir, args.destination)  # BodenAI unique-leaf plan
+    items = plan(args.batch_dir, args.destination)
     for item in items:
         print(f'{item["local"]} -> {item["destination"]}', flush=True)
     if args.dry_run:
@@ -117,5 +166,5 @@ def main(argv=None):
 if __name__ == "__main__":
     raise SystemExit(main())
 
-# Re-export for pipeline imports.
+
 __all__ = ["plan", "sessions_in", "main"]

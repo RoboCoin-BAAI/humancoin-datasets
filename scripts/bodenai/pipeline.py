@@ -2,10 +2,13 @@
 
 Batch CSVs list full session directory URIs under
 ``ks3://.../BodenAI/batch*/stereo_*/<session>/``. Each unit downloads the
-session, converts into Mayi-style ``episode_0000000_K`` segments
-(120 s / 30 s tail), then load → annotate → upload one segment at a time.
+session, converts into ``{session}_K`` segments (120 s / 30 s tail), then
+load → annotate → upload one segment at a time.
 
-Upload planning reuses the Mayi HumanCOIN layout checkers.
+Upload keeps the Mayi group
+``l1_{area}_{common_task_name}_{WxH}_{fps}_{views}/`` and leaf prefix
+``l1_{area}_{taskname}_``, but replaces ``episode_0000000_K`` with
+``{session}_K``.
 """
 
 from __future__ import annotations
@@ -19,7 +22,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +41,6 @@ from humancoin_datasets.upload_data.bodenai.run import plan as upload_plan
 STAGES = ("download", "convert", "load", "annotate", "upload")
 VIDEO = Path("videos/chunk-000/observation.images.head_left_rectified/episode_000000.mp4")
 ANNOTATION = Path("annotation/episode_000000_structured.json")
-SEGMENT = re.compile(r"episode_[0-9]{7}_[0-9]+")
 SOURCE_DEFAULT = "ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/BodenAI/"
 CONVERT = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/bodenai/convert_bodenai.py"
 
@@ -49,11 +50,20 @@ def now():
 
 
 def segment_dirs(converted):
+    """Segments are ``{session}_{n}`` under the converted session directory."""
     if not converted.is_dir():
         return []
-    found = [path for path in converted.iterdir()
-             if path.is_dir() and SEGMENT.fullmatch(path.name)
-             and (path / "meta/info.json").is_file()]
+    prefix = converted.name + "_"
+    found = []
+    for path in converted.iterdir():
+        if not path.is_dir() or not (path / "meta/info.json").is_file():
+            continue
+        if not path.name.startswith(prefix):
+            continue
+        suffix = path.name[len(prefix):]
+        if not suffix.isdigit() or int(suffix) < 1:
+            continue
+        found.append(path)
     return sorted(found, key=lambda path: int(path.name.rsplit("_", 1)[-1]))
 
 
