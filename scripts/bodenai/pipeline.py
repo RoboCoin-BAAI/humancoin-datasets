@@ -280,14 +280,6 @@ def _run_session(uri, args, client, report):
         stages={stage: {"status": "pending"} for stage in STAGES})
     for stage in STAGES:
         record["stages"].setdefault(stage, {"status": "pending"})
-    if args.rerun:
-        # These sessions are upload=done only because several of them shared
-        # one episode_* object. Reusing that record would keep the wrong bytes.
-        for stage in ("load", "annotate", "upload"):
-            record["stages"][stage] = {"status": "pending", "rerun": True}
-        record["status"] = "pending"
-        record.pop("failure", None)
-        atomic_json(record_path, record)
     if record.get("identity_hash") != identity_hash:
         previous_identity = dict(record.get("identity", {}))
         previous_identity["destination"] = identity["destination"]
@@ -443,7 +435,7 @@ def _run_session(uri, args, client, report):
                 raise ValueError(f"Upload plan did not return one segment: {segment.name}")
             result = client.upload_directory(
                 segment, ready[0]["destination"], recursive_copy=True,
-                exclude=("annotation/argus",), force=args.rerun)
+                exclude=("annotation/argus",))
             results.append(dict(segment=segment.name, **result))
             uploaded.add(segment.name)
             done_names = sorted(uploaded, key=lambda item: int(item.rsplit("_", 1)[-1]))
@@ -508,12 +500,6 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--limit", type=int, help="Process only the first N sessions of this batch")
-    parser.add_argument("--only-sources", type=Path,
-                        help="Process only session URIs listed in this file")
-    parser.add_argument("--expect-count", type=int,
-                        help="Fail the batch unless --only-sources matches this many URIs")
-    parser.add_argument("--rerun", action="store_true",
-                        help="Reprocess listed sessions even when upload is already done")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--delete-local", dest="delete_local", action="store_true",
                          help="Delete local session data after upload and after failure (default)")
@@ -525,15 +511,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.jobs < 1 or args.workers < 1
             or (args.limit is not None and args.limit < 1)
-            or (args.expect_count is not None and args.expect_count < 1)
             or not math.isfinite(args.sample_fps) or args.sample_fps <= 0):
         parser.error("jobs, workers, limit and sample-fps must be positive")
-    if args.rerun and args.only_sources is None:
-        parser.error("--rerun requires --only-sources so completed sessions are not reset")
-    if args.only_sources is not None:
-        args.only_sources = args.only_sources.expanduser().resolve()
-        if not args.only_sources.is_file():
-            parser.error(f"--only-sources is not a file: {args.only_sources}")
     for name in ("raw_root", "output_root", "report_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     args.source = prefix(args.source)
@@ -570,13 +549,6 @@ def main(argv=None):
                 raise ValueError("Batch CSV size verification failed")
             paths = read_batch(csv)
             csv.replace(report / csv.name)
-        if args.only_sources is not None:
-            wanted = {prefix(line.strip()) for line in args.only_sources.read_text(encoding="utf-8").splitlines() if line.strip()}
-            paths = [item for item in paths if prefix(item) in wanted]
-            print(f"{args.batch_id}: {len(paths)} sessions selected for processing", flush=True)
-            if args.expect_count is not None and len(paths) != args.expect_count:
-                raise ValueError(
-                    f"{args.batch_id}: expected {args.expect_count} listed sessions, matched {len(paths)}")
         if args.limit is not None:
             paths = paths[: args.limit]
         results = []

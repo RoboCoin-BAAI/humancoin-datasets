@@ -86,7 +86,7 @@ class KS3:
             raise RuntimeError(f"Downloaded size mismatch: expected={item['size']}, actual={actual}: " + item["source_uri"])
         partial.replace(target)
 
-    def upload_directory(self, local, destination, *, recursive_copy=False, exclude=(), update_rule=3, force=False):
+    def upload_directory(self, local, destination, *, recursive_copy=False, exclude=(), update_rule=3):
         local, destination = Path(local).resolve(), prefix(destination)
         files = {}
         for path in sorted(local.rglob("*")):
@@ -103,13 +103,7 @@ class KS3:
         if recursive_copy:
             # Compare content: downloaded files can have newer local mtimes even
             # when unchanged. Size alone can miss edits to metadata/parquet files.
-            # ``force`` replaces every object. Reruns of overwritten leaves need
-            # that: update-rule 3 skips a destination whose timestamp is newer,
-            # even when the bytes belong to another session.
-            if force:
-                arguments = ['-r', '-f', '--read-timeout', '6', '--jobs=64']
-            else:
-                arguments = ['-r', '-u', f'--update-rule={update_rule}', '--read-timeout', '6', '--jobs=64']
+            arguments = ['-r', '-u', f'--update-rule={update_rule}', '--read-timeout', '6', '--jobs=64']
             if exclude:
                 arguments.append('--path-matching')
                 for item in exclude:
