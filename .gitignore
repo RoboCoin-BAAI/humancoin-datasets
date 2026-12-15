@@ -8,3 +8,9 @@ __pycache__/
 logs/
 weights/
 /yolov8s-worldv2.pt
+
+# Build metadata and local runbooks
+*.egg-info/
+humancoin_datasets.egg-info/
+本地运行命令.txt
+服务器运行命令.txt

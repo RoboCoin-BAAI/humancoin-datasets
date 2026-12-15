@@ -1,2 +1,0 @@
-humancoin_datasets
-scripts
