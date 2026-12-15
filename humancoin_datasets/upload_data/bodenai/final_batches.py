@@ -52,6 +52,9 @@ def from_records(report):
         if not isinstance(data, dict) or "stages" not in data:
             continue
         upload = data.get("stages", {}).get("upload", {})
+        # Partial segment uploads on a skipped session are not a published dataset.
+        if upload.get("status") != "done":
+            continue
         source = data.get("identity", {}).get("source")
         if not isinstance(source, str) or not source.strip():
             continue

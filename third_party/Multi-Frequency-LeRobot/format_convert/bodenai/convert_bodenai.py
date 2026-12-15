@@ -591,6 +591,16 @@ def convert(source: Path, output: Path, ffmpeg: str = "ffmpeg",
             for stage, final in zip(stages, finals):
                 shutil.move(str(stage), str(final))
             stages = []
+            # Written only after every segment is in place. A hard kill mid-move
+            # leaves this file absent, so a later run cannot treat a partial
+            # directory as a finished convert.
+            partial = output / ".convert_complete.json.partial"
+            write_json_strict(partial, dict(
+                session=source_session,
+                count=len(finals),
+                segments=[path.name for path in finals],
+            ))
+            partial.replace(output / ".convert_complete.json")
     except BaseException:
         shutil.rmtree(output, ignore_errors=True)
         raise

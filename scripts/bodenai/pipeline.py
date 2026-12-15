@@ -49,6 +49,47 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+CONVERT_COMPLETE = ".convert_complete.json"
+
+
+def conversion_complete(converted, segments):
+    """True only when the convert manifest names exactly the segments on disk."""
+    path = converted / CONVERT_COMPLETE
+    if not path.is_file() or not segments:
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    names = data.get("segments") if isinstance(data, dict) else None
+    if (not isinstance(names, list) or data.get("session") != converted.name
+            or data.get("count") != len(segments)
+            or any(not isinstance(name, str) for name in names)
+            or len(names) != len(set(names))):
+        return False
+    return set(names) == {segment.name for segment in segments}
+
+
+def recorded_convert_matches(previous, segments):
+    """Trust a finished convert record that was not inferred from a partial dir."""
+    names = [segment.name for segment in segments]
+    return (bool(names)
+            and previous.get("status") == "done"
+            and previous.get("completion_basis") != "existing_artifact"
+            and previous.get("segments") == names)
+
+
+def discard_convert_output(converted, args, session):
+    batch = (args.output_root / args.batch_id).resolve()
+    if converted.is_symlink():
+        raise ValueError(f"Unsafe convert cleanup path: {converted}")
+    if not converted.exists():
+        return
+    if converted.resolve().parent != batch or converted.name != session:
+        raise ValueError(f"Unsafe convert cleanup path: {converted}")
+    shutil.rmtree(converted)
+
+
 def segment_dirs(converted):
     """Segments are ``{session}_{n}`` under the converted session directory."""
     if not converted.is_dir():
@@ -83,8 +124,13 @@ def sample_segments(segments):
     return chosen
 
 
-def cleanup_session(raw, converted, args, record, record_path):
-    if record["stages"]["upload"].get("status") != "done":
+def cleanup_session(raw, converted, args, record, record_path, *, require_upload=True):
+    """Delete local raw/converted trees for a session.
+
+    Success path requires verified upload. Failure path passes
+    ``require_upload=False`` so skipped sessions do not keep filling disk.
+    """
+    if require_upload and record["stages"]["upload"].get("status") != "done":
         raise ValueError("Cleanup requires a verified upload")
     targets = ((raw, args.raw_root / args.batch_id),
                (converted, args.output_root / args.batch_id))
@@ -93,7 +139,9 @@ def cleanup_session(raw, converted, args, record, record_path):
             raise ValueError(f"Unsafe session cleanup path: {path}")
         if path.name != record["episode"]:
             raise ValueError(f"Cleanup session mismatch: {path}")
-    record["cleanup"] = dict(status="running", started_at=now())
+    record["cleanup"] = dict(
+        status="running", started_at=now(),
+        reason="upload_done" if require_upload else "failed_or_skipped")
     atomic_json(record_path, record)
     for path, _ in targets:
         if path.exists():
@@ -157,7 +205,66 @@ def run_annotate(args, segment, stream):
                    stdout=stream, stderr=subprocess.STDOUT)
 
 
+def abort_session(name, raw, converted, record_path, args, error):
+    """Mark an escaped failure skipped and delete its local data."""
+    record = None
+    if record_path.is_file():
+        try:
+            loaded = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            loaded = None
+        if isinstance(loaded, dict):
+            record = loaded
+    if record is None:
+        record = dict(episode=name, stages={stage: {"status": "pending"} for stage in STAGES})
+    record["episode"] = name
+    stages = record.get("stages")
+    if not isinstance(stages, dict):
+        stages = {}
+        record["stages"] = stages
+    upload_done = (stages.get("upload") or {}).get("status") == "done"
+    if upload_done:
+        record["status"] = "done"
+        record["cleanup_error"] = str(error)
+        atomic_json(record_path, record)
+        print(f"CLEANUP {name}: upload already done; retry local delete: {error}", flush=True)
+    else:
+        stage = "pipeline"
+        for candidate in STAGES:
+            if (stages.get(candidate) or {}).get("status") == "running":
+                stage = candidate
+                break
+        if stage in STAGES:
+            current = stages.get(stage)
+            if not isinstance(current, dict):
+                current = {}
+                stages[stage] = current
+            current.update(status="failed", finished_at=now(), error=str(error))
+        record.update(status="skipped", failure=dict(stage=stage, error=str(error)))
+        atomic_json(record_path, record)
+        print(f"SKIP {name}: {stage}: {error}", flush=True)
+    if args.delete_local:
+        try:
+            cleanup_session(raw, converted, args, record, record_path,
+                            require_upload=upload_done)
+            print(f"CLEANUP {name}: removed local raw/converted", flush=True)
+        except Exception as cleanup_error:
+            print(f"CLEANUP {name}: failed: {cleanup_error}", flush=True)
+    return record
+
+
 def process_session(uri, args, client, report):
+    name = session_name_from_uri(uri)
+    raw = args.raw_root / args.batch_id / name
+    converted = args.output_root / args.batch_id / name
+    record_path = report / (name + ".json")
+    try:
+        return _run_session(uri, args, client, report)
+    except Exception as error:
+        return abort_session(name, raw, converted, record_path, args, error)
+
+
+def _run_session(uri, args, client, report):
     from humancoin_datasets.upload_data.readme_upload.check_load import validate_dataset_load
 
     name = session_name_from_uri(uri)
@@ -173,6 +280,14 @@ def process_session(uri, args, client, report):
         stages={stage: {"status": "pending"} for stage in STAGES})
     for stage in STAGES:
         record["stages"].setdefault(stage, {"status": "pending"})
+    if args.rerun:
+        # These sessions are upload=done only because several of them shared
+        # one episode_* object. Reusing that record would keep the wrong bytes.
+        for stage in ("load", "annotate", "upload"):
+            record["stages"][stage] = {"status": "pending", "rerun": True}
+        record["status"] = "pending"
+        record.pop("failure", None)
+        atomic_json(record_path, record)
     if record.get("identity_hash") != identity_hash:
         previous_identity = dict(record.get("identity", {}))
         previous_identity["destination"] = identity["destination"]
@@ -202,6 +317,14 @@ def process_session(uri, args, client, report):
         record.update(status="skipped", failure=dict(stage=stage, error=str(error)))
         atomic_json(record_path, record)
         print(f"SKIP {name}: {stage}: {error}", flush=True)
+        if args.delete_local:
+            try:
+                cleanup_session(raw, converted, args, record, record_path,
+                                require_upload=False)
+                print(f"CLEANUP {name}: removed local raw/converted after failure",
+                      flush=True)
+            except Exception as cleanup_error:
+                print(f"CLEANUP {name}: failed: {cleanup_error}", flush=True)
 
     previous = record["stages"]["download"]
     if (raw / ".ks3_download.json").is_file() and previous.get("status") == "done":
@@ -226,12 +349,14 @@ def process_session(uri, args, client, report):
 
     previous = record["stages"]["convert"]
     segments = segment_dirs(converted)
-    if segments and previous.get("status") == "done":
+    complete = (conversion_complete(converted, segments)
+                or recorded_convert_matches(previous, segments))
+    if complete and previous.get("status") == "done":
         print(f"REUSE {name}: convert ({len(segments)} segments)", flush=True)
-    elif segments:
+    elif complete:
         record["stages"]["convert"] = dict(
             previous, status="done", reused=True,
-            completion_basis="existing_artifact",
+            completion_basis="convert_complete",
             segments=[path.name for path in segments])
         atomic_json(record_path, record)
         print(f"REUSE {name}: convert ({len(segments)} segments)", flush=True)
@@ -243,19 +368,21 @@ def process_session(uri, args, client, report):
         log = report / (name + "_convert.log")
         try:
             if converted.exists():
-                raise ValueError(f"Incomplete convert output exists: {converted}")
+                print(f"{name}: discard incomplete convert output", flush=True)
+                discard_convert_output(converted, args, name)
             with log.open("a", encoding="utf-8") as stream:
                 run_convert(args, raw, converted, stream)
             segments = segment_dirs(converted)
-            if not segments:
-                raise ValueError(f"Convert produced no complete segments: {name}")
+            if not conversion_complete(converted, segments):
+                raise ValueError(f"Convert finished without a complete manifest: {name}")
             mark_done("convert", segments=[path.name for path in segments])
         except Exception as error:
             mark_failed("convert", error, log)
             return record
 
     segments = segment_dirs(converted)
-    if not segments:
+    if not conversion_complete(converted, segments) and not recorded_convert_matches(
+            record["stages"]["convert"], segments):
         mark_failed("convert", f"Convert produced no complete segments: {name}")
         return record
 
@@ -316,7 +443,7 @@ def process_session(uri, args, client, report):
                 raise ValueError(f"Upload plan did not return one segment: {segment.name}")
             result = client.upload_directory(
                 segment, ready[0]["destination"], recursive_copy=True,
-                exclude=("annotation/argus",))
+                exclude=("annotation/argus",), force=args.rerun)
             results.append(dict(segment=segment.name, **result))
             uploaded.add(segment.name)
             done_names = sorted(uploaded, key=lambda item: int(item.rsplit("_", 1)[-1]))
@@ -381,9 +508,15 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--limit", type=int, help="Process only the first N sessions of this batch")
+    parser.add_argument("--only-sources", type=Path,
+                        help="Process only session URIs listed in this file")
+    parser.add_argument("--expect-count", type=int,
+                        help="Fail the batch unless --only-sources matches this many URIs")
+    parser.add_argument("--rerun", action="store_true",
+                        help="Reprocess listed sessions even when upload is already done")
     cleanup = parser.add_mutually_exclusive_group()
     cleanup.add_argument("--delete-local", dest="delete_local", action="store_true",
-                         help="Delete local session data after verified upload (default)")
+                         help="Delete local session data after upload and after failure (default)")
     cleanup.add_argument("--keep-local", dest="delete_local", action="store_false",
                          help="Keep local session data after upload")
     parser.set_defaults(delete_local=True)
@@ -392,8 +525,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if (args.jobs < 1 or args.workers < 1
             or (args.limit is not None and args.limit < 1)
+            or (args.expect_count is not None and args.expect_count < 1)
             or not math.isfinite(args.sample_fps) or args.sample_fps <= 0):
         parser.error("jobs, workers, limit and sample-fps must be positive")
+    if args.rerun and args.only_sources is None:
+        parser.error("--rerun requires --only-sources so completed sessions are not reset")
+    if args.only_sources is not None:
+        args.only_sources = args.only_sources.expanduser().resolve()
+        if not args.only_sources.is_file():
+            parser.error(f"--only-sources is not a file: {args.only_sources}")
     for name in ("raw_root", "output_root", "report_root"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     args.source = prefix(args.source)
@@ -430,6 +570,13 @@ def main(argv=None):
                 raise ValueError("Batch CSV size verification failed")
             paths = read_batch(csv)
             csv.replace(report / csv.name)
+        if args.only_sources is not None:
+            wanted = {prefix(line.strip()) for line in args.only_sources.read_text(encoding="utf-8").splitlines() if line.strip()}
+            paths = [item for item in paths if prefix(item) in wanted]
+            print(f"{args.batch_id}: {len(paths)} sessions selected for processing", flush=True)
+            if args.expect_count is not None and len(paths) != args.expect_count:
+                raise ValueError(
+                    f"{args.batch_id}: expected {args.expect_count} listed sessions, matched {len(paths)}")
         if args.limit is not None:
             paths = paths[: args.limit]
         results = []
@@ -440,9 +587,11 @@ def main(argv=None):
                 try:
                     result = future.result()
                 except Exception as error:
-                    result = dict(episode=session_name_from_uri(uri),
-                                  status="failed", error=str(error))
-                    atomic_json(report / (result["episode"] + "_error.json"), result)
+                    name = session_name_from_uri(uri)
+                    result = abort_session(
+                        name, args.raw_root / args.batch_id / name,
+                        args.output_root / args.batch_id / name,
+                        report / (name + ".json"), args, error)
                 results.append(result)
                 atomic_json(report / "summary.json", dict(
                     batch=args.batch_id, total=len(paths), processed=len(results),
