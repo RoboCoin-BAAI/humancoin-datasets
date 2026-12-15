@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 import fcntl
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -148,9 +149,15 @@ def process_task(source, raw_batch, output, report, args, client, published, upl
                     print(f"{target.name}: reusing verified KS3 episode at {uri}", flush=True)
                     continue
                 print(f"{target.name}: KS3 copy incomplete or mismatched, processing source", flush=True)
-            print(f"{target.name}: downloading source objects", flush=True)
-            downloads.download(converter.episode_files(info, row), pool)
-            if not converter.reuse_episode(target, row["length"]):
+            cached = converter.reuse_episode(target, row["length"])
+            paths = converter.episode_files(info, row)
+            if cached and args.delete_local:
+                # Include existing raw files in the cleanup receipt without downloading cached video again.
+                downloads.download(paths, pool, existing_only=True)
+            else:
+                print(f"{target.name}: downloading source objects", flush=True)
+                downloads.download(paths, pool)
+            if not cached:
                 converter.convert_downloaded_episode(raw, target, info, row, stats, tasks, ffmpeg=ffmpeg)
             process_episode(target)
         downloads.save_receipt()
@@ -276,8 +283,13 @@ def main(argv=None):
     args.output_root = args.output_root.expanduser().resolve()
     args.raw_root = (args.raw_root or args.output_root / "raw").expanduser().resolve()
     args.report_root = (args.report_root or args.output_root / "pipeline").expanduser().resolve()
-    if not args.dry_run and shutil.which(args.ffmpeg) is None:
-        parser.error(f"FFmpeg executable not found: {args.ffmpeg}")
+    if not args.dry_run:
+        ffmpeg = shutil.which(args.ffmpeg)
+        if not ffmpeg:
+            parser.error(f"FFmpeg executable not found: {args.ffmpeg}")
+        # The NVIDIA converter invokes ffmpeg by name from its own working directory.
+        args.ffmpeg = str(Path(ffmpeg).absolute())
+        os.environ["PATH"] = os.pathsep.join([str(Path(args.ffmpeg).parent), *os.get_exec_path()])
     if args.dry_run and args.batch_csv:
         client = None
     else:

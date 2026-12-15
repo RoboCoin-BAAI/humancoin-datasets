@@ -31,7 +31,7 @@ class EpisodeDownloads:
             raise ValueError(f"No episode index in {self.source}")
         self.download([*paths, *indices], pool)
 
-    def download(self, paths, pool: ThreadPoolExecutor):
+    def download(self, paths, pool: ThreadPoolExecutor, *, existing_only=False):
         pending = []
         for relative in dict.fromkeys(paths):
             if relative in self.downloaded:
@@ -45,6 +45,8 @@ class EpisodeDownloads:
             item = self.objects.get(relative)
             if item is None or item["size"] <= 0:
                 raise ValueError(f"Missing or empty KS3 object: {self.source}{relative}")
+            if existing_only and not target.exists() and not partial.exists():
+                continue
             pending.append((relative, item, target))
         futures = [(relative, item, pool.submit(self.client.download, dict(item, source_uri=item["uri"]), target))
                    for relative, item, target in pending]

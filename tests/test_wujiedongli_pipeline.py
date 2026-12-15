@@ -139,3 +139,33 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
         "l1_retail_store_organize_desk_task-129_episode_000001",
     }
     assert objects == {args.destination + f"final_batch_csv/{batch}.csv": csv_path.read_bytes()}
+
+
+def test_explicit_ffmpeg_available_to_child_processes(tmp_path, monkeypatch):
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_text("#!/bin/sh\nexit 0\n")
+    ffmpeg.chmod(0o755)
+    monkeypatch.setenv("PATH", "/usr/bin")
+    monkeypatch.setattr(pipeline, "KS3", lambda *args: None)
+    monkeypatch.setattr(pipeline, "batch_sources", lambda *args: [])
+    monkeypatch.setattr(pipeline, "run_batch", lambda *args: None)
+    assert pipeline.main(["--batch-id", "1", "--ks3-tool", str(ffmpeg),
+                          "--ks3-config", str(ffmpeg), "--ffmpeg", str(ffmpeg)]) == 0
+    assert pipeline.shutil.which("ffmpeg") == str(ffmpeg)
+
+
+def test_cached_episode_only_checks_present_raw_files(tmp_path):
+    class Client:
+        def objects(self, source):
+            return [dict(uri=source + path, size=1) for path in ("existing", "missing", "partial")]
+
+        def download(self, item, target):
+            assert target.name in ("existing", "partial")
+            target.write_bytes(b"x")
+
+    (tmp_path / "existing").write_bytes(b"x")
+    (tmp_path / "partial.part").write_bytes(b"x")
+    downloads = pipeline.EpisodeDownloads("ks3://bucket/task/", tmp_path, Client())
+    with pipeline.ThreadPoolExecutor(1) as pool:
+        downloads.download(["existing", "missing", "partial"], pool, existing_only=True)
+    assert downloads.downloaded == {"existing": 1, "partial": 1}
