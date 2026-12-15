@@ -51,7 +51,14 @@ def validate(session, ffmpeg, gaze_python, gaze_root, report_dir):
             if len(names) != expected or not set(names) <= set(table.column_names):
                 raise ValueError(f'Invalid feature columns: {feature}')
             actual = table['timestamp'].to_numpy()
-            if len(actual) != count or not np.allclose(actual, times, atol=1e-5, rtol=0):
+            expected_times = times
+            if feature == 'eye_gaze_predict':
+                # Gaze is exported on the video frame clock.
+                fps = float(info['features'][feature].get('fps', info.get('fps', 30.0)))
+                if not np.isfinite(fps) or fps <= 0:
+                    raise ValueError(f'Invalid gaze FPS: {fps}')
+                expected_times = np.arange(count) / fps
+            if len(actual) != count or not np.allclose(actual, expected_times, atol=1e-5, rtol=0):
                 raise ValueError(f'Frame/timestamp mismatch: {feature}')
         checks.append(dict(episode=episode.name, frames=count))
     for script in ['check_gaze.py', 'check_gaze_align.py']:
