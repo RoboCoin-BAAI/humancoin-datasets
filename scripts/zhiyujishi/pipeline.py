@@ -22,12 +22,10 @@ from humancoin_datasets.download_data.base.run import read_batch
 from humancoin_datasets.download_data.downloader import KS3Downloader, session_source
 from humancoin_datasets.download_data.zhiyujishi.inventory import REQUIRED_FILES, SOURCE
 from humancoin_datasets.upload_data.base.cleanup import cleanup
+from humancoin_datasets.upload_data.base.publication import ANNOTATION, STEREO_KEYS, read_metadata
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
-from humancoin_datasets.upload_data.zhiyujishi.run import (
-    DESTINATION, FINAL_ANNOTATION, RAW_ANNOTATION, STEREO_KEYS,
-    plan as upload_plan, read_metadata,
-)
+from humancoin_datasets.upload_data.zhiyujishi.run import DESTINATION, RAW_ANNOTATION, plan_recording
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
 
@@ -56,7 +54,6 @@ def load_batch_sources(csv_path, client):
 
     uri = f"{SOURCE}batch_csv/{csv_path.name}"
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Fetching batch CSV: {uri}", flush=True)
     with TemporaryDirectory(dir=csv_path.parent) as temporary:
         downloaded = Path(temporary) / csv_path.name
         client.copy(uri, str(downloaded))
@@ -97,11 +94,9 @@ def process_recording(source, name, batch, args, client, report):
                 or not group.rsplit("_", 2)[0].endswith(f"_{width}x{height}")
                 or not dataset.startswith("l1_") or not dataset.endswith(f"-{name}") or "/" in dataset):
             raise UploadReceiptError(f"Upload receipt does not match the current layout: {target} ({record_path})")
-        print(f"{name}: reusing verified upload", flush=True)
         return record
 
     stage = "download"
-    print(f"{name}: download or verify local source", flush=True)
     try:
         KS3Downloader(raw.parent, args.ks3_tool, args.ks3_config, args.jobs).download(source)
         for required in REQUIRED_FILES:
@@ -115,8 +110,10 @@ def process_recording(source, name, batch, args, client, report):
                                 str(converted), "--ffmpeg", args.ffmpeg], report / f"{name}_convert.log", cwd=REPO)
         evidence = read_metadata(converted / RAW_ANNOTATION)
         source_annotation = raw / "annotation.json"
-        if evidence.get("source") != dict(file=str(source_annotation),
-                                          sha256=sha256(source_annotation.read_bytes()).hexdigest()):
+        expected_source = dict(file=str(source_annotation), sha256=sha256(source_annotation.read_bytes()).hexdigest())
+        provenance = evidence.get("annotation_provenance")
+        if (not isinstance(provenance, dict) or provenance.get("provider") != "zhiyujishi"
+                or evidence.get("source") != expected_source):
             raise ValueError(f"Converted supplier annotation does not match the download: {converted}")
 
         stage = "load"
@@ -132,7 +129,7 @@ def process_recording(source, name, batch, args, client, report):
             atomic_json(record_path, record)
 
         stage = "annotate"
-        annotation = converted / FINAL_ANNOTATION
+        annotation = converted / ANNOTATION
         if annotation.parent.is_symlink() or annotation.is_symlink():
             raise ValueError(f"Annotation must not be a symlink: {annotation}")
         annotation_digest = record.get("annotation_sha256")
@@ -159,7 +156,7 @@ def process_recording(source, name, batch, args, client, report):
             raise ValueError(f"Verified Argus result changed: {annotation}")
 
         stage = "upload"
-        (_, target, _, _), = upload_plan(converted, args.destination)
+        target = plan_recording(converted, info, name, args.destination)
         record["upload"] = client.upload_directory(converted, target, recursive_copy=True)
         record.pop("failure", None)
         atomic_json(record_path, record)

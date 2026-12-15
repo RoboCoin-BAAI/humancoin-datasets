@@ -8,6 +8,7 @@ import tempfile
 
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
 from humancoin_datasets.download_data.base.batch import batch_name
+from humancoin_datasets.download_data.wujiedongli.inventory import is_task_source
 
 HEADERS = ('原始数据路径', '最终数据路径')
 
@@ -19,8 +20,10 @@ def publish(rows, batch, destination, directory, client, csv_folder='final_batch
     pairs = sorted(set((prefix(source), prefix(target)) for source, target in rows))
     if not pairs:
         raise ValueError('No successfully uploaded datasets available for final CSV')
-    if len({target for _, target in pairs}) != len(pairs):
-        raise ValueError('A final dataset path cannot refer to multiple sources')
+    # A Wujiedongli task produces one final dataset per episode.
+    single_output_sources = [source for source, _ in pairs if not is_task_source(source)]
+    if len(set(single_output_sources)) != len(single_output_sources) or len({target for _, target in pairs}) != len(pairs):
+        raise ValueError('Conflicting original/final path mappings')
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / (batch + '.csv')

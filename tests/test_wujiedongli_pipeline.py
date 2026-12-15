@@ -48,7 +48,7 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
         index = row["episode_index"]
         assert source == raw and sample.parent == converted and processed_indices[len(uploaded)] == index
         assert downloaded == metadata.union(*(media[i] for i in processed_indices if i <= index))
-        features = {key: dict(dtype="video", shape=[1080, 1920, 3], fps=30) for key in run.STEREO_KEYS}
+        features = {key: dict(dtype="video", shape=[1080, 1920, 3], fps=30) for key in pipeline.STEREO_KEYS}
         write(sample / "meta/info.json", dict(codebase_version="v2.1", total_episodes=1, features=features))
         write(sample / "meta/episodes.jsonl", dict(episode_index=0))
 
@@ -114,10 +114,6 @@ def test_pipeline_publishes_one_row_per_episode_before_cleanup(tmp_path, monkeyp
             return existing
 
         monkeypatch.setattr(pipeline, "reuse_published_episode", reuse)
-    def unexpected_load(*args, **kwargs):
-        pytest.fail("The pipeline should load converted episodes once before annotation")
-
-    monkeypatch.setattr(run, "validate_dataset_load", unexpected_load)
     csv_path = args.output_root / "final_batch_csv" / f"{batch}.csv"
     if failure:
         with pytest.raises(RuntimeError, match="1 of 1 tasks failed"):
@@ -169,3 +165,14 @@ def test_cached_episode_only_checks_present_raw_files(tmp_path):
     with pipeline.ThreadPoolExecutor(1) as pool:
         downloads.download(["existing", "missing", "partial"], pool, existing_only=True)
     assert downloads.downloaded == {"existing": 1, "partial": 1}
+
+
+def test_multiple_outputs_are_only_allowed_for_task_sources(tmp_path):
+    source = "ks3://example/recording/"
+    targets = [run.DESTINATION + name for name in ("first/", "second/")]
+    with pytest.raises(ValueError, match="Conflicting"):
+        pipeline.publish([(source, target) for target in targets], "1", run.DESTINATION, tmp_path, None)
+    csv_path = tmp_path / "mapping.csv"
+    csv_path.write_text("原始数据路径,最终数据路径\n" + "".join(f"{source},{target}\n" for target in targets))
+    with pytest.raises(ValueError, match="Duplicate source"):
+        read_mapping(csv_path, run.DESTINATION)

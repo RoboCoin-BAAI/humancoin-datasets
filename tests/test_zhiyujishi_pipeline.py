@@ -101,7 +101,7 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
         def upload_directory(self, local, target, *, recursive_copy):
             name = local.name
             assert recursive_copy and target == targets[name]
-            assert (local / pipeline.RAW_ANNOTATION).is_file() and (local / pipeline.FINAL_ANNOTATION).is_file()
+            assert (local / pipeline.RAW_ANNOTATION).is_file() and (local / pipeline.ANNOTATION).is_file()
             events.append(("upload", name))
             sizes = file_sizes(local)
             objects.update({target + path: (local / path).read_bytes() for path in sizes})
@@ -159,14 +159,14 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
             )))
         elif stage == "load":
             assert command[-2:] == ["--mode", "sampled"]
-            assert not (dataset / pipeline.FINAL_ANNOTATION).exists()
+            assert not (dataset / pipeline.ANNOTATION).exists()
         else:
             assert command[command.index("--data") + 1].endswith(f"/{pipeline.STEREO_KEYS[0]}/episode_000000.mp4")
-            assert command[command.index("--output") + 1] == str(dataset / pipeline.FINAL_ANNOTATION)
+            assert command[command.index("--output") + 1] == str(dataset / pipeline.ANNOTATION)
             assert command.count("--retry-once") == 1
             if name == ids[1] and fail_annotation:
                 raise RuntimeError("mock Argus failure")
-            (dataset / pipeline.FINAL_ANNOTATION).write_text(json.dumps(dict(
+            (dataset / pipeline.ANNOTATION).write_text(json.dumps(dict(
                 scene_classification={"area": "study_room"}, common_task_name="organize_task", task_name="organize desk",
             )))
 

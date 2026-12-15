@@ -23,23 +23,6 @@
 
 与京东的文件布局一致，供应商标注整理后写入 `annotation/raw_episode_000000_structured.json`。文件保留有效片段的动作描述、物品名、手别和原始动作词，并记录源 `annotation.json` 的路径和 SHA256。完整原文件保存在源录制目录。有效时间区间与视频时间范围取交集。任务描述来自源标注或 `--task`，缺失时留空，同时写入 `meta/tasks.jsonl` 和 `meta/episodes.jsonl`。
 
-如另行运行 Argus 视频标注，可将结果写入 `annotation/episode_000000_structured.json`。
-
-需要英文版时，可显式添加 `--translation-model qwen3.7-plus` 并设置 `XMSXB_API_KEY`（可选 `XMSXB_BASE_URL`），或 `DASHSCOPE_API_KEY` 和 `DASHSCOPE_BASE_URL`。Qwen API 接收待译文本，并可根据有效片段补齐缺失的任务描述。
-
-当前转换器要求固定的 equidistant 双目标定、左右帧采集时间逐帧一致，以及可对应源采集顺序的 H.264 码流。验证失败时退出，保留临时产物供排查。
-
-## KS3 分组预览
-
-`--batch-dir` 可指定单条转换结果或整批目录。上传需要 Argus 正式标注。外层分组使用 `l1_{area}_{common_task_name}_{宽}x{高}_{fps}fps_{views}views`，组内使用 `l1_{area}_{task_name}-{原录制ID}`。`area`、`common_task_name` 和 `task_name` 来自 `annotation/episode_000000_structured.json`，任务名中的空格转为下划线。`--dry-run` 只在本地打印目标路径。
-
-```bash
-.venv/bin/python -m humancoin_datasets.upload_data.zhiyujishi.run \
-  --batch-dir "$HOME/Documents/智域基石/zhiyujishi_humancoin/l1_study_room_pack_box-186463" \
-  --destination ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/ \
-  --dry-run
-```
-
 ## 批次流水线
 
 批次流水线默认在 `~/data/zhiyujishi/batches/` 查找清单，`--csv-root` 可指定其他缓存目录。正式运行时，缺失的清单会从 `ks3://baai-eai-pwm/archebase_1000/batch_csv/` 下载，校验后存入缓存目录。可用 `--batch-csv` 指定已有的本地清单，或使用 `--start-batch` 和 `--end-batch` 处理包含首尾的连续批次。下面的 `--dry-run` 只读取本地清单。
@@ -51,14 +34,15 @@
 正式运行环境需要智域基石转换依赖、HumanCOIN 加载器、Argus 依赖、FFmpeg 和 KS3 客户端，并沿用终端里的 Argus API 环境变量。批次流水线默认发布到 `ks3://baai-eai-pwm/archebase_1000/zhiyujishi_humancoin/`。可用 `ZHIYUJISHI_KS3_DESTINATION` 覆盖默认路径，显式传入 `--destination` 的优先级最高。
 
 ```bash
-ZHIYUJISHI_PYTHON=/opt/ego/bin/python \
-  bash scripts/zhiyujishi/run_background.sh \
+bash scripts/zhiyujishi/run_background.sh \
     --start-batch 2 --end-batch 184 \
     --workers 6 --jobs 16 \
     --ffmpeg /opt/ego/bin/ffmpeg --delete-local
 ```
 
-每条录制依次下载、转换、做 HumanCOIN 抽样加载检查、对校正左目执行 Argus 标注及结构化、分类上传。成功条目先写入 `final_batch_csv`，续跑时将新成功的条目补入同一份清单。阶段日志和上传回执在 `~/data/zhiyujishi_pipeline/`，后台脚本打印 PID 和 `~/logs/zhiyujishi/` 中的日志路径。
+后台脚本会打印进程 PID、日志和 PID 文件路径。可用 `tail -f <日志路径>` 查看进度。
+
+每条录制依次下载、转换、做 HumanCOIN 抽样加载检查、对校正左目执行 Argus 标注及结构化、分类上传。成功条目先写入 `final_batch_csv`，续跑时将新成功的条目补入同一份清单。阶段日志和上传回执在 `~/data/zhiyujishi_pipeline/`。
 
 续跑要求双目分辨率为 `1600×900`，并且已有上传回执中的路径符合当前分类规则。旧分辨率的本地转换结果会在加载阶段报错。遇到不符合当前规则的上传回执时，批次会报错并保留原有发布清单及本地数据。
 

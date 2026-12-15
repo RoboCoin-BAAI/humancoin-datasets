@@ -1,8 +1,6 @@
 """Download a PRT chunk batch and its device calibration XML files."""
 
-import argparse
 import csv
-import fcntl
 import fnmatch
 import hashlib
 import json
@@ -16,7 +14,6 @@ import tempfile
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.downloader import (
     DownloadError,
     DownloadResult,
@@ -24,7 +21,7 @@ from humancoin_datasets.download_data.downloader import (
     RECEIPT as LEGACY_RECEIPT,
 )
 from humancoin_datasets.download_data.prt.inventory import CHUNK_NAME, SESSION_NAME, SOURCE
-from humancoin_datasets.upload_data.ks3 import KS3, atomic_json
+from humancoin_datasets.upload_data.ks3 import atomic_json
 
 
 CALIBRATION_DIRS = ("内外参", "280小时内外参", "373小时内外参")
@@ -274,64 +271,7 @@ def download_chunk(source, output, tool, config, jobs, calibration):
             raise ValueError(f"Missing color video stream: {stream}")
     target = calibration["path"]
     attach_calibration(result.path, source, device, target.stem, calibration["source_uris"])
-    print(f"Downloaded {result.path}; calibration: {target}", flush=True)
     return result.path
-
-
-def download_batch(sources, output, tool, config, jobs):
-    output = Path(output).expanduser().resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    raw_root = output.parent
-    archive = (raw_root.parent if raw_root.name == "raw" else raw_root) / "calibration_archive"
-    client = KS3(tool, config)
-    with (output / ".prt_download.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        calibrations = calibration_index(client)
-        archived = {}
-        manifest = {"unit": "chunk directory", "chunks": []}
-        failed = 0
-        for index, source in enumerate(sources, 1):
-            relative = source[len(SOURCE):].rstrip("/")
-            date, device, session, _chunk = relative.split("/")
-            record = {
-                "source_uri": source,
-                "relative_path": relative,
-                "device_id": device,
-                "selected_video_streams": list(VIDEO_STREAMS),
-                "status": "pending",
-            }
-            manifest["chunks"].append(record)
-            atomic_json(output / "download_manifest.json", manifest)
-            print(f"[{index}/{len(sources)}] {source}", flush=True)
-            try:
-                matches = calibrations.get(device, [])
-                if not matches:
-                    raise ValueError(f"No calibration XML found for device {device}")
-                if len({(item["size"], item["etag"]) for item in matches}) != 1:
-                    raise ValueError(f"Conflicting calibration XML files for device {device}")
-                parent = output / date / device / session
-                if not parent.resolve().is_relative_to(output):
-                    raise ValueError("Download destination escapes the batch directory")
-                if device not in archived:
-                    archived[device] = archive_calibration(client, matches[0], archive / device)
-                target = archived[device]
-                source_uris = [match["uri"] for match in matches]
-                result = PRTDownloader(parent, tool, config, jobs).download(source)
-                for stream in VIDEO_STREAMS:
-                    if not any((result.path / stream).glob("*.mp4")):
-                        raise ValueError(f"Missing color video stream: {stream}")
-                attach_calibration(result.path, source, device, target.stem, source_uris)
-                record.update(status="downloaded", calibration_sha256=target.stem,
-                              calibration_source_uris=source_uris,
-                              calibration_path=os.path.relpath(target, output))
-                print(f"Downloaded {result.path}; calibration: {target}", flush=True)
-            except (OSError, RuntimeError, ValueError, ET.ParseError) as error:
-                failed += 1
-                record.update(status="failed", error=str(error))
-                print(f"Failed: {error}", flush=True)
-            atomic_json(output / "download_manifest.json", manifest)
-    print(f"Finished: {len(sources) - failed} succeeded, {failed} failed", flush=True)
-    return int(failed > 0)
 
 
 def fetch_batch(client, batch, path):
@@ -341,40 +281,3 @@ def fetch_batch(client, batch, path):
     if len(matches) != 1 or matches[0]["size"] != path.stat().st_size:
         raise RuntimeError("Downloaded CSV size verification failed")
     return read_chunks(path)
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    batch = parser.add_mutually_exclusive_group(required=True)
-    batch.add_argument("--batch-csv", type=Path, help="Local batch CSV, e.g. batch_0000001.csv")
-    batch.add_argument("--batch-id", type=batch_name, help="Read a batch CSV from PRT KS3 batch_csv/")
-    parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--ks3-tool", type=Path, default=Path("/opt/ks3/ks3util-2.18"))
-    parser.add_argument("--ks3-config", type=Path, default=Path("/opt/ks3/ks3util-config-team"))
-    parser.add_argument("--jobs", type=int, default=32)
-    args = parser.parse_args(argv)
-    if not 1 <= args.jobs <= 10000:
-        parser.error("--jobs must be between 1 and 10000")
-    tool, config = args.ks3_tool.expanduser().resolve(), args.ks3_config.expanduser().resolve()
-
-    with tempfile.TemporaryDirectory(prefix="prt-batch-") as directory:
-        if args.batch_csv:
-            batch_csv = args.batch_csv.expanduser()
-            try:
-                name = batch_name(batch_csv.stem)
-            except argparse.ArgumentTypeError as error:
-                parser.error(str(error))
-        else:
-            name = args.batch_id
-            batch_csv = Path(directory) / (name + ".csv")
-        try:
-            sources = (read_chunks(batch_csv) if args.batch_csv
-                       else fetch_batch(KS3(tool, config), name, batch_csv))
-        except (OSError, UnicodeError, csv.Error, ValueError) as error:
-            parser.error(str(error))
-
-    return download_batch(sources, args.output_dir / name, tool, config, args.jobs)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

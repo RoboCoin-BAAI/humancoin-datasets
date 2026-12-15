@@ -23,10 +23,11 @@ from humancoin_datasets.download_data.downloader import RECEIPT
 from humancoin_datasets.download_data.wujiedongli.episodes import EpisodeDownloads
 from humancoin_datasets.download_data.wujiedongli.inventory import SOURCE, TASK
 from humancoin_datasets.upload_data.base.cleanup import file_sizes
+from humancoin_datasets.upload_data.base.publication import ANNOTATION, STEREO_KEYS, read_metadata
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, prefix
 from humancoin_datasets.upload_data.wujiedongli.run import (
-    ANNOTATION, DESTINATION, FLAT_EPISODE, STEREO_KEYS, plan_episode, read_metadata, upload_episode,
+    DESTINATION, FLAT_EPISODE, plan_episode,
 )
 
 
@@ -101,7 +102,7 @@ def reuse_published_episode(target, candidates, source_info, row, downloads, arg
             for relative in ("meta/info.json", "meta/episodes.jsonl", ANNOTATION, converter.DATASET_MANIFEST):
                 item = objects[relative]
                 downloads.client.download(dict(item, source_uri=item["uri"]), sample / relative)
-            _, _, expected, info, _ = plan_episode(sample, args.destination)
+            expected, info = plan_episode(sample, args.destination)
             metadata = read_metadata(sample / "meta/episodes.jsonl")
             manifest = read_metadata(sample / converter.DATASET_MANIFEST)
             if (uri == expected and info.get("total_frames") == metadata.get("length") == row["length"]
@@ -120,18 +121,17 @@ def process_task(source, raw_batch, output, report, args, client, published, upl
     downloads = EpisodeDownloads(source, raw, client)
 
     def process_episode(episode):
-        print(f"{episode.name}: checking HumanCoin load", flush=True)
         run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
                             "--dataset", str(episode), "--mode", "sampled"],
                            report / f"{episode.name}_load.log", cwd=REPO)
         video = episode / f"videos/chunk-000/{STEREO_KEYS[0]}/episode_000000.mp4"
-        print(f"{episode.name}: annotating or validating existing annotation", flush=True)
         run_logged_command([sys.executable, str(ARGUS), "--data", str(video), "--output", str(episode / ANNOTATION),
                             "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", str(args.cap),
                             "--retry-once"],
                            report / f"{episode.name}_annotate.log", cwd=REPO)
-        item = plan_episode(episode, args.destination)
-        uploaded[episode] = (item[2], upload_episode(item, client))
+        target, _ = plan_episode(episode, args.destination)
+        receipt = client.upload_directory(episode, target, recursive_copy=True, exclude=("annotation/argus",))
+        uploaded[episode] = (target, receipt)
 
     ffmpeg = shutil.which(args.ffmpeg)
     with ThreadPoolExecutor(max_workers=min(args.jobs, 5)) as pool:
@@ -146,16 +146,13 @@ def process_task(source, raw_batch, output, report, args, client, published, upl
                 uri = reuse_published_episode(target, candidates, info, row, downloads, args)
                 if uri:
                     uploaded[target] = (uri, None)
-                    print(f"{target.name}: reusing verified KS3 episode at {uri}", flush=True)
                     continue
-                print(f"{target.name}: KS3 copy incomplete or mismatched, processing source", flush=True)
             cached = converter.reuse_episode(target, row["length"])
             paths = converter.episode_files(info, row)
             if cached and args.delete_local:
                 # Include existing raw files in the cleanup receipt without downloading cached video again.
                 downloads.download(paths, pool, existing_only=True)
             else:
-                print(f"{target.name}: downloading source objects", flush=True)
                 downloads.download(paths, pool)
             if not cached:
                 converter.convert_downloaded_episode(raw, target, info, row, stats, tasks, ffmpeg=ffmpeg)
@@ -232,7 +229,6 @@ def run_batch(batch, sources, args, client, published=None):
             raise RuntimeError(f"{failures} of {len(sources)} tasks failed; published {len(rows)} episodes")
         if args.delete_local:
             cleanup_batch(sources, episode_raw, receipts)
-            print(f"{batch}: removed verified local task directories", flush=True)
 
 
 def main(argv=None):
@@ -303,8 +299,6 @@ def main(argv=None):
         published = published_episodes(args.destination, client) if args.resume_ks3 and client is not None else {}
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f"Could not read existing KS3 episodes: {error}\n")
-    if args.resume_ks3 and client is not None:
-        print(f"Found {len(published)} episode IDs to verify at {args.destination}", flush=True)
 
     failed = False
     for batch in batches:

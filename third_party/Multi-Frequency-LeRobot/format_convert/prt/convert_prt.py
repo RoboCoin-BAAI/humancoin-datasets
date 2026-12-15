@@ -352,8 +352,6 @@ def write_video(source, target, maps, source_size, size, count, fps, ffmpeg):
                     raise ValueError("Video dimensions do not match the device calibration")
                 encoder.stdin.write(cv2.remap(image, *maps, cv2.INTER_LINEAR).tobytes())
                 written += 1
-                if written % 300 == 0:
-                    print(f"{source.parent.name}: {written}/{count} frames", flush=True)
                 if written == count:
                     break
             encoder.stdin.close()
@@ -445,34 +443,32 @@ def write_sensors(chunk, stage, origin, last):
     return features, stats
 
 
-def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None,
-            crop_shift_y=DEFAULT_CROP_SHIFT_Y):
+def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", crop_shift_y=DEFAULT_CROP_SHIFT_Y):
     chunk, output = Path(chunk).resolve(), Path(output).expanduser().absolute()
     if output.exists() or output.is_symlink():
         raise FileExistsError(f"Refusing to overwrite: {output}")
     if output.resolve().is_relative_to(chunk) or chunk.is_relative_to(output.resolve()):
         raise ValueError("Output must be separate from the raw chunk")
-    if not np.isfinite(fps) or fps <= 0 or (max_frames is not None and max_frames < 2):
-        raise ValueError("FPS must be positive; --max-frames must be at least 2")
+    if not np.isfinite(fps) or fps <= 0:
+        raise ValueError("FPS must be positive")
     cameras, device, calibration_digest, source_imucam = read_calibration(chunk)
     paths = [chunk / f"vst_{side}/vst_{side}_video.mp4" for side in CAMERAS]
     timing = [read_video_timing(path) for path in paths]
     if not np.array_equal(timing[0][0], timing[1][0]) or any(item[1] != cameras[0][4] for item in timing):
         raise ValueError("Left/right video capture timestamps or calibrated dimensions differ")
-    times = timing[0][0][:max_frames]
+    times = timing[0][0]
     if len(times) < 2:
         raise ValueError("Expected at least two stereo frames")
     chunk_info = json.loads((chunk / "chunk_timestamps.json").read_text())
     if (times[0] < chunk_info["start_timestamp_xrtime"] * 1000
             or times[-1] > chunk_info["end_timestamp_xrtime"] * 1000):
         raise ValueError("MP4 nanosecond capture times are outside the chunk microsecond clock range")
-    source_masks = [recorded_field_of_view(path, len(timing[0][0])) for path in paths]
+    source_masks = [recorded_field_of_view(path, len(times)) for path in paths]
     params, maps = stereo_geometry(cameras, source_masks, crop_shift_y)
     params.update(calibration_device_id=device, calibration_sha256=calibration_digest)
     verify_stereo(paths, cameras, params, len(times))
     origin, last = int(times[0]), int(times[-1])
     seconds, size = (times - origin) / 1e9, tuple(params["resolution"])
-    baseline = -params["P2"][0][3] / params["P2"][0][0]
     output.parent.mkdir(parents=True, exist_ok=True)
     stage = Path(mkdtemp(prefix=f".{output.name}.partial-", dir=output.parent))
     try:
@@ -484,7 +480,6 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
         for i, (side, path, remap) in enumerate(zip(CAMERAS, paths, maps)):
             key = CAMERAS[side]
             relative = layout.DEFAULT_VIDEO_PATH.format(**EPISODE, video_key=key)
-            print(f"Writing {side}: {len(times)} rectified frames at {size[0]}x{size[1]}", flush=True)
             video = write_video(path, stage / relative, remap, cameras[0][4], size, len(times), fps, ffmpeg)
             features[key] = dict(dtype="video", shape=[size[1], size[0], 3],
                 names=["height", "width", "channel"], fps=fps,
@@ -512,7 +507,6 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", max_frames=None
     except BaseException:
         print(f"Incomplete output retained: {stage}", file=sys.stderr, flush=True)
         raise
-    return dict(output=str(output), frame_pairs=len(times), rectified_resolution=list(size), baseline_m=baseline)
 
 
 def main(argv=None):
@@ -522,7 +516,6 @@ def main(argv=None):
     parser.add_argument("--ffmpeg", default="ffmpeg")
     parser.add_argument("--fps", type=float, default=30., help="Nominal output video playback FPS")
     parser.add_argument("--task", default="", help="Task text, otherwise empty until annotation")
-    parser.add_argument("--max-frames", type=int, help="Preview only: convert the first N frames")
     parser.add_argument("--crop-shift-y", type=int, default=DEFAULT_CROP_SHIFT_Y,
                         help="Shift the crop center down in rectified pixels (default: %(default)s; 0 = centered)")
     args = parser.parse_args(argv)
@@ -545,13 +538,11 @@ def main(argv=None):
     for chunk in chunks:
         target = output if single else output / chunk.relative_to(source)
         try:
-            result = convert(chunk, target, ffmpeg=ffmpeg, fps=args.fps, task=args.task,
-                             max_frames=args.max_frames, crop_shift_y=args.crop_shift_y)
+            convert(chunk, target, ffmpeg=ffmpeg, fps=args.fps, task=args.task,
+                    crop_shift_y=args.crop_shift_y)
         except Exception as error:
             print(f"Failed {chunk}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
             failed += 1
-        else:
-            print(json.dumps(result, ensure_ascii=False), flush=True)
     print(f"Summary: {len(chunks) - failed} succeeded, {failed} failed", file=sys.stderr)
     return int(bool(failed))
 

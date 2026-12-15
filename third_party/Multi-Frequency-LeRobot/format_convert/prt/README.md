@@ -4,24 +4,12 @@
 
 ```bash
 /opt/ego/bin/python third_party/Multi-Frequency-LeRobot/format_convert/prt/convert_prt.py \
-  --source "$HOME/data/prt/raw/batch_0000001" \
+  --source "$HOME/data/prt/batch_0000001" \
   --output-dir "$HOME/data/prt_humancoin/batch_0000001" \
   --ffmpeg /opt/ego/bin/ffmpeg
 ```
 
 一个原始 chunk 对应一个独立 HumanCOIN 数据集、一个 episode。批次转换保留 `日期/设备编号/会话/chunk_编号/` 层级，避免不同会话的 `chunk_000` 相互覆盖。`--source` 也接受单条 chunk 或会话目录；单条模式下 `--output-dir` 是该条数据集的最终目录。已有输出拒绝覆盖，单条失败后继续转换其他条目，最终返回非零状态。失败产物保存在输出父目录的 `.名称.partial-*` 下。
-
-## 先生成样例
-
-当前本地样例的前 90 帧约为 3 秒。`--max-frames` 仅用于预览，正式转换去掉该参数。样例已生成左右各 90 帧、2328×1738 的校正视频，基线约 5.99 厘米；HumanCOIN 已成功读取第 0、45、89 帧及全部声明的观测字段。
-
-```bash
-.venv/bin/python third_party/Multi-Frequency-LeRobot/format_convert/prt/convert_prt.py \
-  --source "$HOME/Documents/prt/20260702_230621_JWRZSL/chunk_000" \
-  --output-dir "$HOME/Documents/prt_humancoin_preview/20260702_230621_JWRZSL/chunk_000" \
-  --ffmpeg /usr/bin/ffmpeg \
-  --max-frames 90
-```
 
 ## 输入与校正
 
@@ -30,7 +18,7 @@
 每条 chunk 需要两路 `vst_left/vst_left_video.mp4`、`vst_right/vst_right_video.mp4`，以及 `chunk_timestamps.json`、`imu/imu_data.jsonl`、`slam/poses.jsonl`、`hand_tracking/hand_keypoints.jsonl`。转换器按 `calibrations/source.json` 中的设备编号和 SHA-256 读取共享标定库中的 XML，并检查文件哈希。旧版下载仍从 chunk 自带的同名设备 XML 读取。
 
 - `vst_left` 对应 XML 的 `rgb-left`，`vst_right` 对应 `rgb-right`。实际视频尺寸必须与 XML 一致，不自动缩放或猜测裁剪。
-- 使用 `FISHEYE_4_PARAMETERS` 的前四个径向系数，通过 OpenCV fisheye 在一次重映射中完成去畸变和立体矫正。结合 XML 的 `undistortion_limit` 和源视频中持续贴边的黑色遮挡，选择两路共同有效的裁剪区域，并更新左右投影矩阵与 `Q`。预览与正式转换从完整源视频抽取相同的遮挡检测帧。
+- 使用 `FISHEYE_4_PARAMETERS` 的前四个径向系数，通过 OpenCV fisheye 在一次重映射中完成去畸变和立体矫正。结合 XML 的 `undistortion_limit` 和源视频中持续贴边的黑色遮挡，选择两路共同有效的裁剪区域，并更新左右投影矩阵与 `Q`。
 - XML `Rig` 按 `p_camera = R_rig @ p_reference + t_rig` 解释，得到 `R_right_left = R_right @ R_left.T` 和 `t_right_left = t_right - R_right_left @ t_left`。该解释通过本地样例图像匹配验证，属于数据验证得到的约定。每条转换前再抽查首、中、末帧的匹配点，纵向误差或视差方向不符时报错。平移以米记录，与 XML 中的基线说明一致。
 - 从 MP4 的 8 字节大端元数据读取纳秒采集时间。样例导出器额外写入一个相差不到 1 微秒的起始时间，只有匹配该模式时跳过首个元数据条目。左右采集时间必须逐帧一致，无法建立对应关系时报错。
 - 传感器 `t` 按微秒读取并检查严格递增。传感器记录允许早于或晚于 chunk 的 XR 时钟范围，输出只保留左目首末帧之间的样本。所有 Parquet 时间相对于左目首帧。`--fps` 默认 30，仅控制视频播放速度，不替换采集时间。

@@ -21,10 +21,11 @@ from humancoin_datasets.download_data.prt.run import (
     LEGACY_RECEIPT, RECEIPT, SOURCE, download_chunk, fetch_batch, prepare_calibrations, read_chunks,
 )
 from humancoin_datasets.upload_data.base.cleanup import file_sizes
+from humancoin_datasets.upload_data.base.publication import ANNOTATION, STEREO_KEYS, read_metadata
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 from humancoin_datasets.upload_data.prt.run import (
-    ANNOTATION, AUDIO_PATH, DESTINATION, STEREO_KEYS, UPLOAD_EXCLUDE, plan_sample, read_metadata,
+    AUDIO_PATH, DESTINATION, UPLOAD_EXCLUDE, plan_sample,
 )
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
@@ -34,8 +35,8 @@ ARGUS = REPO / "third_party/argus/review/base/run.py"
 LEFT_VIDEO = f"videos/chunk-000/{STEREO_KEYS[0]}/episode_000000.mp4"
 
 
-class ChunkConversionError(RuntimeError):
-    """A converter exited unsuccessfully for one chunk."""
+class ChunkProcessingError(RuntimeError):
+    """A chunk failed conversion or label validation."""
 
 
 def relative_chunk(source):
@@ -96,9 +97,7 @@ def process_chunk(source, raw_batch, output_batch, report, args, client, calibra
     if row is not None:
         if row[0] != source or not row[1].startswith(args.destination):
             raise ValueError(f"Upload receipt does not match the current source or destination: {receipt_path}")
-        print(f"{relative}: already published and verified", flush=True)
         return row
-    print(f"{relative}: downloading", flush=True)
     download_chunk(source, raw_batch, args.ks3_tool, args.ks3_config, args.jobs, calibration)
     if sample.exists():
         audio = sample / AUDIO_PATH
@@ -112,15 +111,13 @@ def process_chunk(source, raw_batch, output_batch, report, args, client, calibra
             frames = stream.frames or sum(1 for _ in container.decode(stream))
         if frames <= 0 or frames != info.get("total_frames"):
             raise ValueError(f"Existing conversion does not contain all {frames} source frames: {sample}")
-        print(f"{relative}: reusing full conversion", flush=True)
     else:
-        print(f"{relative}: converting", flush=True)
         try:
             run_logged_command([sys.executable, str(CONVERTER), "--source", str(raw),
                                 "--output-dir", str(sample), "--ffmpeg", args.ffmpeg],
                                logs / "convert.log", cwd=REPO)
         except RuntimeError as error:
-            raise ChunkConversionError(str(error)) from error
+            raise ChunkProcessingError(str(error)) from error
     run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
                         "--dataset", str(sample), "--mode", "sampled"], logs / "load.log", cwd=REPO)
     annotation = sample / ANNOTATION
@@ -128,17 +125,17 @@ def process_chunk(source, raw_batch, output_batch, report, args, client, calibra
         raise ValueError(f"Unsafe annotation path: {annotation}")
     if not annotation.is_file():
         qwen_settings(args.model)
-    print(f"{relative}: annotating or validating existing annotation", flush=True)
     run_logged_command([sys.executable, str(ARGUS), "--data", str(sample / LEFT_VIDEO),
                         "--output", str(annotation), "--model", args.model,
                         "--sample-fps", str(args.sample_fps), "--cap", str(args.cap), "--retry-once"],
                        logs / "annotate.log", cwd=REPO)
     identity = relative.as_posix().replace("/", "_")
-    _, _, target, _, _ = plan_sample(sample, identity, source, args.destination)
-    print(f"{relative}: uploading", flush=True)
+    try:
+        target = plan_sample(sample, identity, args.destination)
+    except ValueError as error:
+        raise ChunkProcessingError(str(error)) from error
     receipt = client.upload_directory(sample, target, recursive_copy=True, exclude=UPLOAD_EXCLUDE)
     atomic_json(receipt_path, {"source": source, "receipt": receipt})
-    print(f"{relative}: uploaded", flush=True)
     return source, target
 
 
@@ -181,10 +178,9 @@ def run_batch(batch, sources, args, client):
                             relative = relative_chunk(source)
                             receipt = read_metadata(report / relative / "published.json")["receipt"]
                             cleanup_chunk(source, raw / relative, output / relative, receipt)
-                            print(f"{relative}: uploaded and removed local files", flush=True)
                     except Exception as error:
                         failed += 1
-                        if not isinstance(error, ChunkConversionError):
+                        if not isinstance(error, ChunkProcessingError):
                             stop_scheduling = True
                         print(f"Failed {source}: {error}", file=sys.stderr, flush=True)
                 if not stop_scheduling:

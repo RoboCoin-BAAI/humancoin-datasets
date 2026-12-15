@@ -21,7 +21,8 @@ def write_json(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
-@pytest.mark.parametrize("mode", ["keep", "delete", "conversion_failure", "upload_failure", "partial_upload", "unexpected_file"])
+@pytest.mark.parametrize("mode", ["keep", "delete", "conversion_failure", "invalid_annotation", "upload_failure",
+                                  "partial_upload", "unexpected_file"])
 def test_prt_pipeline_processes_each_chunk_before_publishing(tmp_path, monkeypatch, mode):
     raw_root, output_root = tmp_path / "prt", tmp_path / "prt_humancoin"
     raws = [raw_root / BATCH / relative for relative in RELATIVES]
@@ -109,7 +110,8 @@ def test_prt_pipeline_processes_each_chunk_before_publishing(tmp_path, monkeypat
             assert argv[1] == str(pipeline.ARGUS) and "--retry-once" in argv
             write_json(Path(argv[argv.index("--output") + 1]), {
                 "scene_classification": {"area": "study_room"},
-                "task_name": "assemble paper craft", "common_task_name": "assemble_task",
+                "task_name": None if mode == "invalid_annotation" and index == 0 else "assemble paper craft",
+                "common_task_name": "assemble_task",
             })
         assert log == output_root / "pipeline" / BATCH / RELATIVES[index] / f"{events[-1].split('-')[0]}.log"
 
@@ -122,16 +124,25 @@ def test_prt_pipeline_processes_each_chunk_before_publishing(tmp_path, monkeypat
                             "--ks3-tool", sys.executable, "--ks3-config", str(config), "--ffmpeg", sys.executable,
                             "--jobs", "3", "--workers", "1",
                             "--keep-local" if mode == "keep" else "--delete-local"])
-    assert result == int(mode in {"conversion_failure", "upload_failure", "partial_upload", "unexpected_file"})
+    assert result == int(mode in {"conversion_failure", "invalid_annotation", "upload_failure",
+                                  "partial_upload", "unexpected_file"})
     assert archive.is_file()
     csv = output_root / "final_batch_csv" / f"{BATCH}.csv"
     if mode != "upload_failure":
         assert remote[pipeline.DESTINATION + f"final_batch_csv/{BATCH}.csv"] == csv.read_bytes()
     if mode == "conversion_failure":
         assert events == ["download-0", "convert-0", "download-1", "convert-1", "load-1", "annotate-1", "upload-1"]
-        assert raws[0].is_dir() and not samples[0].exists()
+        assert raws[0].is_dir()
         assert not raws[1].exists() and not samples[1].exists()
+        assert not samples[0].exists()
         assert (output_root / "pipeline" / BATCH / RELATIVES[0] / "convert.log").is_file()
+        assert (output_root / "pipeline" / BATCH / RELATIVES[1] / "published.json").is_file()
+        assert [row["original_path"] for row in read_mapping(csv, pipeline.DESTINATION)] == [SOURCES[1]]
+    elif mode == "invalid_annotation":
+        assert events == ["download-0", "convert-0", "load-0", "annotate-0",
+                          "download-1", "convert-1", "load-1", "annotate-1", "upload-1"]
+        assert raws[0].is_dir() and samples[0].is_dir()
+        assert not raws[1].exists() and not samples[1].exists()
         assert (output_root / "pipeline" / BATCH / RELATIVES[1] / "published.json").is_file()
         assert [row["original_path"] for row in read_mapping(csv, pipeline.DESTINATION)] == [SOURCES[1]]
     elif mode == "partial_upload":

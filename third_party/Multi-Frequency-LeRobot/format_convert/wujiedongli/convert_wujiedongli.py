@@ -424,7 +424,6 @@ def write_episode(source, target, info, row, stats, features, tasks, start_index
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"Refusing to overwrite: {target}")
         stage.rename(target)
-    print(f"{target}: {row['length']} master frames", flush=True)
 
 
 def convert_downloaded_episode(source, target, info, row, stats, tasks, *, ffmpeg):

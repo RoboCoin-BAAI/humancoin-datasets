@@ -12,6 +12,10 @@ SOURCE = "ks3://baai-eai-pwm/baai-eai-pwm-humancoin-waibu/wujiedongli/"
 TASK = re.compile(r"task-[0-9]+")
 
 
+def is_task_source(uri):
+    return uri.startswith(SOURCE) and uri.endswith("/") and bool(TASK.fullmatch(uri[len(SOURCE):-1]))
+
+
 def discover(source, tool, config):
     command = [str(tool), "-c", str(config), "-L", "EN", "--loglevel=off",
                "--disable-endpoint-redirect", "--connect-timeout=8", "--read-timeout=30"]
@@ -19,7 +23,7 @@ def discover(source, tool, config):
     tasks = set()
     for line in listing.splitlines():
         uri = line.strip()
-        if uri.startswith(source) and uri.endswith("/") and TASK.fullmatch(uri[len(SOURCE):-1]):
+        if uri.startswith(source) and is_task_source(uri):
             tasks.add(uri)
     if not tasks:
         raise ValueError(f"No task directories found under {source}")

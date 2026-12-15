@@ -13,6 +13,8 @@ if [[ -z "$python_bin" ]]; then
         python_bin="$VIRTUAL_ENV/bin/python"
     elif [[ -x /opt/ego/bin/python ]]; then
         python_bin=/opt/ego/bin/python
+    elif [[ -x "$repo_dir/.venv/bin/python" ]]; then
+        python_bin="$repo_dir/.venv/bin/python"
     else
         python_bin=python3
     fi
@@ -20,7 +22,11 @@ fi
 cd "$repo_dir"
 command -v "$python_bin" >/dev/null || { echo "Python not found: $python_bin" >&2; exit 2; }
 
-log_dir="$HOME/logs/zhiyujishi"
+if [[ "$1" == --help || "$1" == -h ]]; then
+    exec "$python_bin" scripts/zhiyujishi/pipeline.py "$@"
+fi
+
+log_dir="${ZHIYUJISHI_LOG_DIR:-$HOME/logs/zhiyujishi}"
 mkdir -p "$log_dir"
 run_id="$(date +%Y%m%d_%H%M%S)_$$"
 log_file="$log_dir/pipeline_$run_id.log"

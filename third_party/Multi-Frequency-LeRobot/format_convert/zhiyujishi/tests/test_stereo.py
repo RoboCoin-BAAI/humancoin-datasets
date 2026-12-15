@@ -1,8 +1,6 @@
-import io
 import json
 from pathlib import Path
 import sys
-import urllib.request
 
 import cv2
 import numpy as np
@@ -70,86 +68,6 @@ def test_structured_annotation_clips_and_preserves_source_evidence(tmp_path, des
         dict(index=1, verbs=valid["verbs"], reference_objects=["托盘"])]
 
 
-@pytest.mark.parametrize("gateway, missing_id", [(False, False), (True, False), (False, True)])
-def test_translate_annotation_uses_argus_api_and_preserves_source_evidence(monkeypatch, gateway, missing_id):
-    row = dict(start_s=0.125, end_s=1.5, arm="right", text="拿起书", object="书", action=[])
-    evidence = dict(source_segments=[dict(index=3, verbs=["拿起"])])
-    annotation = dict(task_description="整理", subtask=[row], annotation_provenance=evidence)
-    for name in ("XMSXB_API_KEY", "XMSXB_BASE_URL", "DASHSCOPE_API_KEY", "DASHSCOPE_BASE_URL",
-                 "ARGUS_ESTIMATED_CNY_LEDGER"):
-        monkeypatch.delenv(name, raising=False)
-    prefix = "XMSXB" if gateway else "DASHSCOPE"
-    monkeypatch.setenv(f"{prefix}_API_KEY", "test-key")
-    monkeypatch.setenv(f"{prefix}_BASE_URL", "https://argus.test/v1")
-
-    def respond(request, timeout):
-        assert request.full_url == "https://argus.test/v1/chat/completions" and timeout == 120
-        assert request.get_header("Authorization") == "Bearer test-key"
-        body = json.loads(request.data)
-        assert body["model"] == "qwen3.7-plus" and body["response_format"] == {"type": "json_object"}
-        assert ("chat_template_kwargs" in body) == (not gateway)
-        message, = body["messages"]
-        assert json.loads(message["content"].split("\n", 1)[1]) == {
-            "texts": {"0": "整理", "1": "拿起书", "2": "书"}, "glossary": {},
-        }
-        translations = {"2": "book", "1": "Pick up the book", "0": "Tidy up"}
-        if missing_id:
-            del translations["1"]
-        content = json.dumps(dict(translations=translations))
-        return io.BytesIO(json.dumps(dict(choices=[dict(finish_reason="stop", message=dict(content=content))])).encode())
-
-    monkeypatch.setattr(urllib.request, "urlopen", respond)
-    if missing_id:
-        with pytest.raises(ValueError, match="changed the source text IDs"):
-            converter.translate_annotation(annotation, converter.TRANSLATION_MODEL)
-        assert annotation["task_description"] == "整理" and row["text"] == "拿起书"
-        return
-    converter.translate_annotation(annotation, converter.TRANSLATION_MODEL)
-    assert annotation["task_description"] == "Tidy up"
-    assert (row["text"], row["object"], row["start_s"], row["end_s"], row["arm"]) == (
-        "Pick up the book", "book", 0.125, 1.5, "right")
-    assert evidence["source_segments"] == [dict(index=3, verbs=["拿起"])]
-
-
-def test_translate_annotation_rejects_untranslated_result(monkeypatch):
-    annotation = dict(task_description="整理", subtask=[], annotation_provenance={})
-    monkeypatch.setattr(converter, "translate_texts", lambda texts, model: texts)
-    with pytest.raises(ValueError, match="non-English"):
-        converter.translate_annotation(annotation, converter.TRANSLATION_MODEL)
-    assert annotation["task_description"] == "整理"
-
-
-def test_missing_task_and_subtask_text_stay_empty(monkeypatch):
-    annotation = dict(task_description=None, subtask=[dict(text="", object=None)])
-
-    def unexpected_request(*args, **kwargs):
-        pytest.fail("Task summarization requires at least one action description")
-
-    monkeypatch.setattr(converter, "request_qwen_json", unexpected_request)
-    converter.translate_annotation(annotation, converter.TRANSLATION_MODEL)
-    assert annotation["task_description"] is None
-
-
-@pytest.mark.parametrize("desc", [None, "186460"])
-def test_missing_task_is_summarized_from_subtasks(tmp_path, monkeypatch, desc):
-    segment = dict(startTime=0, endTime=1_000_000_000, verbs=["place"],
-                   description="Place books in a tray.", objects=["books"], hand="both")
-    source = dict(annoDetail=dict(desc=desc, timeSegment=dict(segments=[segment])))
-    source_file = tmp_path / "186460" / "annotation.json"
-    annotation = structured_annotation(source_file, tmp_path / "out", b"", source, 0, 1_000_000_000, None)
-    assert annotation["task_description"] is None
-
-    def summarize(content, model, max_tokens):
-        assert json.loads(content.split("\n", 1)[1]) == [segment["description"]]
-        assert model == converter.TRANSLATION_MODEL
-        return {"task_description": "Organize books in a tray"}
-
-    monkeypatch.setattr(converter, "request_qwen_json", summarize)
-    converter.translate_annotation(annotation, converter.TRANSLATION_MODEL)
-    assert annotation["task_description"] == "Organize books in a tray"
-    assert annotation["annotation_provenance"]["task_description_source"] == "subtasks"
-
-
 def test_batch_cli_uses_requested_encoder_and_continues_after_failure(tmp_path, monkeypatch):
     source = tmp_path / "source" / "batch_0000001"
     output = tmp_path / "output" / "batch_0000001"
@@ -160,8 +78,7 @@ def test_batch_cli_uses_requested_encoder_and_continues_after_failure(tmp_path, 
         (sample / "annotation.json").touch()
     calls = []
 
-    def convert(recording, target, *, ffmpeg, translation_model, **kwargs):
-        assert translation_model is None
+    def convert(recording, target, *, ffmpeg, **kwargs):
         calls.append((recording, target, ffmpeg))
         if recording.name == "186460":
             raise ValueError("Bad recording")
