@@ -7,12 +7,12 @@ import subprocess
 import sys
 
 
-def main():
+def main(pipeline=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--start-batch", "--start_batch", type=int)
     parser.add_argument("--end-batch", "--end_batch", type=int)
     args, pipeline_args = parser.parse_known_args()
-    pipeline = Path(__file__).with_name("pipeline.py")
+    pipeline = pipeline or Path(__file__).with_name("pipeline.py")
     if args.start_batch is None and args.end_batch is None:
         return subprocess.call([sys.executable, "-u", str(pipeline), *pipeline_args])
     if args.start_batch is None or args.end_batch is None:

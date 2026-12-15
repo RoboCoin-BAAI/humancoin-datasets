@@ -44,9 +44,9 @@ def publish(rows, batch, destination, directory, client, csv_folder='final_batch
     return uri
 
 
-def from_records(report):
+def from_records(report, pattern='instance-*.json'):
     rows = []
-    for path in sorted(Path(report).glob('instance-*.json')):
+    for path in sorted(Path(report).glob(pattern)):
         data = json.loads(path.read_text(encoding='utf-8'))
         upload = data.get('stages', {}).get('upload', {})
         if upload.get('status') == 'done':

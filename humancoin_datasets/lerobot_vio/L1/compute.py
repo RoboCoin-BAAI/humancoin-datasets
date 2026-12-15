@@ -10,7 +10,8 @@ import sys
 from uuid import uuid4
 
 
-def plan_session(session, input_mode='rectified', zupt=False):
+def plan_session(session, input_mode='rectified', zupt=False, *,
+                 imu_feature='observation.imu', rectified_extrinsics=False):
     if input_mode not in ('raw', 'rectified'):
         raise ValueError('Invalid input mode')
     session = Path(session).resolve()
@@ -21,7 +22,7 @@ def plan_session(session, input_mode='rectified', zupt=False):
     for episode in episodes:
         prefix = f'{episode.parent.name}_{episode.name}_' if len(episodes) > 1 else ''
         calibration = session / 'calibrations'
-        paths = dict(imu=episode / 'observation.imu.parquet',
+        paths = dict(imu=episode / f'{imu_feature}.parquet',
                      manifest=calibration / f'{prefix}dataset_manifest.json',
                      rectify=calibration / f'{prefix}rectify_params.yaml',
                      camera_imu=calibration / 'camera_imu-camchain-imucam.yaml',
@@ -29,6 +30,9 @@ def plan_session(session, input_mode='rectified', zupt=False):
                      stereo_calibration=calibration / 'camera-camchain.yaml')
         if input_mode == 'raw':
             for key in ('manifest', 'rectify', 'stereo_calibration'):
+                paths.pop(key)
+        if rectified_extrinsics:
+            for key in ('imu_calibration', 'rectify', 'stereo_calibration'):
                 paths.pop(key)
         for side in ('left', 'right'):
             key = f'observation.images.head_{side}' + ('_rectified' if input_mode == 'rectified' else '')
@@ -38,8 +42,11 @@ def plan_session(session, input_mode='rectified', zupt=False):
             if not path.is_file():
                 raise ValueError(f'Missing {key}: {path}; run L1 stereo rectification first')
         folder = ('vio_raw' if input_mode == 'raw' else 'vio') + ('_zupt' if zupt else '')
-        plans.append(dict(session=session, episode=episode, input_mode=input_mode, **paths,
-                          output=session / folder / episode.parent.name / episode.name))
+        plan = dict(session=session, episode=episode, input_mode=input_mode, **paths,
+                    output=session / folder / episode.parent.name / episode.name)
+        if rectified_extrinsics:
+            plan.update(rectified_extrinsics=True, imu_noise_source='OpenVINS config/rpng_sim (reference)')
+        plans.append(plan)
     return plans
 
 
@@ -164,13 +171,16 @@ def prepare(plan, work, *, stereo_tolerance_s=.001, downsample_cameras=False, ra
             raise ValueError('Only left-reference stereo is supported')
         runtime_manifest = work / 'dataset_manifest.json'
         runtime_manifest.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-        rectification = yaml.safe_load(plan['rectify'].read_text(encoding='utf-8'))
-        runtime_rectify = work / 'rectify_params.yaml'
-        runtime_rectify.write_text(yaml.safe_dump(dict(rectified=rectification.get('rectified', rectification))), encoding='utf-8')
+        runtime_rectify = None
+        if not plan.get('rectified_extrinsics'):
+            rectification = yaml.safe_load(plan['rectify'].read_text(encoding='utf-8'))
+            runtime_rectify = work / 'rectify_params.yaml'
+            runtime_rectify.write_text(yaml.safe_dump(dict(rectified=rectification.get('rectified', rectification))), encoding='utf-8')
         calibration = prepare_rectified_openvins_calibration(
             runtime_manifest, plan['camera_imu'], plan['imu_calibration'], runtime_rectify,
-            work / 'config', stereo_camera_path=plan['stereo_calibration'],
-            downsample_cameras=downsample_cameras)
+            work / 'config', stereo_camera_path=plan.get('stereo_calibration'),
+            downsample_cameras=downsample_cameras,
+            rectified_extrinsics=plan.get('rectified_extrinsics', False))
         videos = {side: plan[f'{side}_video'] for side in ('left', 'right')}
     zupt_settings = configure_zupt(calibration.estimator_config_path, zupt)
     camera_samples = {side: runtime_camera_samples(times[side]) for side in ('left', 'right')}
@@ -178,11 +188,6 @@ def prepare(plan, work, *, stereo_tolerance_s=.001, downsample_cameras=False, ra
         json.dumps({side: camera_samples[side][1] for side in camera_samples}, indent=2), encoding='utf-8')
     matches = match_stereo_timestamps(
         camera_samples['left'][0], camera_samples['right'][0], tolerance_s=stereo_tolerance_s)
-    pairs = work / 'stereo_pairs.csv'
-    with pairs.open('w', newline='', encoding='utf-8') as stream:
-        writer = csv.writer(stream)
-        writer.writerow(['timestamp', 'left_frame_index', 'right_frame_index'])
-        writer.writerows((p.timestamp, p.left_frame_index, p.right_frame_index) for p in matches.pairs)
     imu = pq.read_table(plan['imu']).to_pydict()
     imu, normalization = normalize_imu(imu)
     imu_times = validate_times(imu['timestamp'], 'IMU')
@@ -192,6 +197,19 @@ def prepare(plan, work, *, stereo_tolerance_s=.001, downsample_cameras=False, ra
     from .imu_diagnostics import summarize
     diagnostics = summarize(imu, times['left'], calibration.timeshift_cam_imu_s)
     diagnostics['normalization'] = normalization
+    selected_pairs = matches.pairs
+    if plan.get('rectified_extrinsics'):
+        offset = calibration.timeshift_cam_imu_s
+        selected_pairs = [p for p in matches.pairs if imu_times[0] <= p.timestamp + offset <= imu_times[-1]]
+        if not selected_pairs:
+            raise ValueError('No stereo pairs inside IMU time coverage')
+        diagnostics['stereo_pairs_outside_imu_coverage'] = len(matches.pairs) - len(selected_pairs)
+        diagnostics['imu_noise_source'] = plan['imu_noise_source']
+    pairs = work / 'stereo_pairs.csv'
+    with pairs.open('w', newline='', encoding='utf-8') as stream:
+        writer = csv.writer(stream)
+        writer.writerow(['timestamp', 'left_frame_index', 'right_frame_index'])
+        writer.writerows((p.timestamp, p.left_frame_index, p.right_frame_index) for p in selected_pairs)
     (work / 'imu_diagnostics.json').write_text(json.dumps(diagnostics, indent=2, allow_nan=False), encoding='utf-8')
     imu_path = work / 'imu_clean.csv'
     with imu_path.open('w', newline='', encoding='utf-8') as stream:
@@ -211,12 +229,18 @@ def run_episode(plan, *, openvins_root, start_s=0., duration_s=None,
                 time_offset_mode='estimate', timing_bootstrap='auto', prepare_only=False, quality_thresholds=None,
                 raw_center_crop_calibration=False, zupt=False, init_mode='auto'):
     root = Path(openvins_root).expanduser().resolve()
+    if plan.get('rectified_extrinsics'):
+        reference = root / 'config/rpng_sim/kalibr_imu_chain.yaml'
+        if not reference.is_file():
+            raise FileNotFoundError(reference)
+        plan = dict(plan, imu_calibration=reference)
     entry = root / 'ov_offline/run.py'
     binary = root / 'ov_msckf/build-release/openvins_offline_native'
     if not prepare_only and (not entry.is_file() or not binary.is_file()):
         raise ValueError(f'Build-release the ROS-free offline target first: {binary}')
     output = plan['output']
-    if not output.resolve().is_relative_to(plan['session']) or output.is_symlink():
+    artifact_root = plan.get('artifact_root', plan['session'])
+    if not output.resolve().is_relative_to(artifact_root) or output.is_symlink():
         raise ValueError('VIO output escapes dataset')
     # A fresh run preserves previous results and avoids mixing old/new artifacts.
     work = output / '.work' / uuid4().hex
@@ -289,8 +313,9 @@ def run_episode(plan, *, openvins_root, start_s=0., duration_s=None,
         metadata.update(published_to_lerobot=True, zupt_enabled=bool(zupt))
         provenance = staging / plan['episode'].relative_to(plan['session']) / (
             'left_camera_pose_provenance.json' if plan.get('publish_left_camera_pose') else 'relative_head_pose_provenance.json')
-        provenance_data = dict(**metadata, report=str((output / 'report.json').relative_to(plan['session'])),
-                               zupt_settings=report['zupt_settings'])
+        provenance_data = dict(**metadata, zupt_settings=report['zupt_settings'])
+        if artifact_root == plan['session']:
+            provenance_data['report'] = str((output / 'report.json').relative_to(plan['session']))
         if plan.get('publish_left_camera_pose'):
             provenance.write_text(json.dumps(provenance_data, indent=2, allow_nan=False), encoding='utf-8')
         else:
@@ -300,9 +325,9 @@ def run_episode(plan, *, openvins_root, start_s=0., duration_s=None,
             key = plan['episode'].relative_to(plan['session']).as_posix()
             feature.setdefault('provenance_by_episode', {})[key] = provenance_data
             info_path.write_text(json.dumps(info, indent=2, allow_nan=False), encoding='utf-8')
-    relative_output = output.relative_to(plan['session'])
-    staged_output = staging / relative_output
-    staged_output.mkdir(parents=True)
+    relative_output = output.relative_to(artifact_root)
+    staged_output = staging / relative_output if artifact_root == plan['session'] else output
+    staged_output.mkdir(parents=True, exist_ok=artifact_root != plan['session'])
     arrays['quality_status'] = np.array(quality['status'])
     np.savez_compressed(staged_output / 'trajectory.npz', **arrays)
     report['lerobot'] = metadata
@@ -341,9 +366,10 @@ def run_initialization_policy(plan, options):
     }[policy]
     attempts = []
     base = 'vio_raw' if plan.get('input_mode') == 'raw' else 'vio'
+    artifact_root = plan.get('artifact_root', plan['session'])
     for mode in modes:
         attempt = dict(plan)
-        attempt['output'] = plan['session'] / (base + ('_zupt' if mode == 'static-zupt' else '')) / plan['episode'].parent.name / plan['episode'].name
+        attempt['output'] = artifact_root / (base + ('_zupt' if mode == 'static-zupt' else '')) / plan['episode'].parent.name / plan['episode'].name
         try:
             result = run_episode(attempt, **options, init_mode='static' if mode == 'static-zupt' else 'dynamic',
                                  zupt=mode == 'static-zupt')
@@ -359,7 +385,7 @@ def run_initialization_policy(plan, options):
             break
     selected = attempts[-1]['mode'] if result['status'] == 'done' else None
     selection = dict(policy=policy, selected_mode=selected, attempts=attempts)
-    path = plan['session'] / base / plan['episode'].parent.name / plan['episode'].name / 'fallback_selection.json'
+    path = artifact_root / base / plan['episode'].parent.name / plan['episode'].name / 'fallback_selection.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     import os
     temporary = path.with_name(f'.{path.name}-{uuid4().hex}')
@@ -390,7 +416,7 @@ def run_with_policy(plan, options):
     if result['status'] in ('failed_quality', 'failed') and not options.get('prepare_only'):
         retry_plan = dict(plan)
         base = plan.get('output_family') or ('vio_raw' if plan.get('input_mode') == 'raw' else 'vio')
-        retry_plan['output'] = plan['session'] / (base + '_zupt') / plan['episode'].parent.name / plan['episode'].name
+        retry_plan['output'] = plan.get('artifact_root', plan['session']) / (base + '_zupt') / plan['episode'].parent.name / plan['episode'].name
         try:
             result = run_episode(retry_plan, **{**options, 'zupt': True})
         except Exception as exc:

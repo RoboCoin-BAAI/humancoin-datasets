@@ -136,6 +136,7 @@ def main(argv=None):
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--cameras', nargs='+', default=list(CAMERAS))
     parser.add_argument('--weights', type=Path, default=Path(__file__).resolve().parents[2] / 'conf/models/yolov8n-face.pt')
+    parser.add_argument('--conf', type=float, default=.35, help='Minimum face detection confidence')
     parser.add_argument('--state-dir', type=Path, required=True, help='Persistent run state outside the input tree')
     parser.add_argument('--threads', type=int, default=2)
     parser.add_argument('--dry-run', action='store_true')
@@ -162,8 +163,10 @@ def main(argv=None):
     worker_gpus = ([devices[int(gpu)].strip() if devices is not None else gpu for gpu in gpus]
                    if device == 'cuda' else ['cpu'])
     weights = args.weights.resolve(strict=True)
+    if not .25 <= args.conf <= 1:
+        parser.error('--conf must be between 0.25 and 1')
     config = dict(face_weights=str(weights), weights_sha256=sha256(weights), device=device, threads=args.threads,
-                  conf=.35, imgsz=960, scale=1.35, blur_strength=1., method='gaussian', track_gap=0, track_scale=1.25)
+                  conf=args.conf, imgsz=960, scale=1.35, blur_strength=1., method='gaussian', track_gap=0, track_scale=1.25)
     for name in ('jobs', 'logs', 'work'):
         (state / name).mkdir(parents=True, exist_ok=True)
     jobs = queue.Queue()

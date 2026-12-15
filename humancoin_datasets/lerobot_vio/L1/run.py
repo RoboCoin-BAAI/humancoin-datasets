@@ -13,8 +13,8 @@ from humancoin_datasets.lerobot_vio.L1.compute import plan_session, run_session
 from humancoin_datasets.lerobot_vio.L1.quality import DEFAULTS
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(argv=None, *, planner=plan_session, description=__doc__, default_init=None):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--source', required=True, type=Path)
     parser.add_argument('--openvins-root', type=Path, default=Path(__file__).resolve().parents[3] / 'third_party' / 'open_vins')
     parser.add_argument('--workers', type=int, default=1)
@@ -39,7 +39,7 @@ def main(argv=None):
     parser.add_argument("--sessions-file", type=Path, help="JSON list of selected session paths")
     args = parser.parse_args(argv)
     if args.init_mode is None:
-        args.init_mode = 'auto' if args.zupt or args.zupt_fallback else 'static-then-dynamic'
+        args.init_mode = 'auto' if args.zupt or args.zupt_fallback else default_init or 'static-then-dynamic'
     if args.init_mode in ('static-zupt', 'dynamic', 'static-then-dynamic', 'dynamic-then-static') and (args.zupt or args.zupt_fallback):
         parser.error('Use --init-mode alone; do not combine with legacy --zupt/--zupt-fallback')
     if args.workers < 1 or any(not math.isfinite(v) or v < 0 for v in (args.start_s, args.stereo_tolerance_s)):
@@ -54,7 +54,7 @@ def main(argv=None):
     jobs, failed = [], 0
     for session in sessions:
         try:
-            jobs.extend(plan_session(session, input_mode=args.input_mode, zupt=args.zupt))
+            jobs.extend(planner(session, input_mode=args.input_mode, zupt=args.zupt))
         except Exception as exc:
             failed += 1
             print(json.dumps(dict(session=str(session), status='failed', error=str(exc))), flush=True)
