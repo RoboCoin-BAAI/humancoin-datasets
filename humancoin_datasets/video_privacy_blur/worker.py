@@ -155,8 +155,13 @@ def main():
 
 def persistent_main():
     """Serve sequential requests with one model, keeping stdout for the protocol."""
-    import contextlib
+    import os
     import traceback
+
+    # Libraries (e.g. the ultralytics logger) and child processes write to fd 1 directly.
+    protocol = os.fdopen(os.dup(1), 'w', buffering=1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
     from .batch import sha256, write_json
     from .detectors import FaceDetectorYOLO
     from .utils import choose_device
@@ -168,23 +173,22 @@ def persistent_main():
             request = json.loads(Path(json.loads(line)['request']).read_text())
             config = request['config']
             selected = tuple(config[k] for k in ('face_weights', 'weights_sha256', 'device', 'conf', 'imgsz'))
-            with contextlib.redirect_stdout(sys.stderr):
-                if detector is None:
-                    if sha256(config['face_weights']) != config['weights_sha256']:
-                        raise RuntimeError('Model weights changed before loading')
-                    detector = FaceDetectorYOLO(config['face_weights'], choose_device(config['device']),
-                                                config['conf'], config['imgsz'])
-                    model_config = selected
-                elif selected != model_config:
-                    raise RuntimeError('Model configuration changed in resident worker')
-                output = Path(request['output'])
-                result = render(Path(request['source']), output, config, detector=detector)
-                write_json(output.with_suffix('.report.json'), result)
+            if detector is None:
+                if sha256(config['face_weights']) != config['weights_sha256']:
+                    raise RuntimeError('Model weights changed before loading')
+                detector = FaceDetectorYOLO(config['face_weights'], choose_device(config['device']),
+                                            config['conf'], config['imgsz'])
+                model_config = selected
+            elif selected != model_config:
+                raise RuntimeError('Model configuration changed in resident worker')
+            output = Path(request['output'])
+            result = render(Path(request['source']), output, config, detector=detector)
+            write_json(output.with_suffix('.report.json'), result)
             response = {'ok': True}
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
             response = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
-        print(json.dumps(response), flush=True)
+        print(json.dumps(response), file=protocol, flush=True)
 
 
 if __name__ == '__main__':
