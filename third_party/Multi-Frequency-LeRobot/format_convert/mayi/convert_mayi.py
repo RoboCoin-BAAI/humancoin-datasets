@@ -523,6 +523,8 @@ def convert(source: Path, output: Path, episode_index: int, ffmpeg: str = "ffmpe
     stages = []
     results = []
     # Do not pre-create ``output``: an empty dir after SIGKILL would block pipeline retry.
+    # Parent batch dir must exist for TemporaryDirectory(dir=output.parent).
+    output.parent.mkdir(parents=True, exist_ok=True)
     try:
         with tempfile.TemporaryDirectory(prefix="mayi_convert_", dir=str(output.parent)) as temporary:
             temporary = Path(temporary)

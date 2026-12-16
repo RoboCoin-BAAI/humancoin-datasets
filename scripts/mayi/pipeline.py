@@ -125,6 +125,8 @@ def annotation_credentials():
 
 
 def run_convert(args, converted, episode_index, stream):
+    # convert_mayi writes temps under converted.parent; ensure batch dir exists.
+    Path(converted).parent.mkdir(parents=True, exist_ok=True)
     values = [args.python,
               REPO / "third_party/Multi-Frequency-LeRobot/format_convert/mayi/convert_mayi.py",
               "--source", args.source_cache, "--output-dir", converted,
