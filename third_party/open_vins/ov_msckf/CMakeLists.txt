@@ -39,8 +39,10 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g3 -Wall -Wuninitialized -fno-omit-fram
 # Find our ROS version!
 # NOTE: Default to using the ROS1 package if both are in our enviroment
 # NOTE: https://github.com/romainreignier/share_ros1_ros2_lib_demo
-find_package(catkin QUIET COMPONENTS roscpp)
-find_package(ament_cmake QUIET)
+if (ENABLE_ROS)
+    find_package(catkin QUIET COMPONENTS roscpp)
+    find_package(ament_cmake QUIET)
+endif ()
 if (catkin_FOUND AND ENABLE_ROS)
     message(STATUS "ROS *1* version found, building ROS1.cmake")
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/ROS1.cmake)
