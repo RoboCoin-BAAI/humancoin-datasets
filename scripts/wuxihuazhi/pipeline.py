@@ -396,7 +396,7 @@ def main(argv=None):
     if args.start_batch is not None:
         if args.end_batch is None or not 1 <= args.start_batch <= args.end_batch:
             parser.error("Require 1 <= --start-batch <= --end-batch")
-        batch_ids = [batch_name(index) for index in range(args.start_batch, args.end_batch + 1)]
+        batch_ids = [batch_name(str(index)) for index in range(args.start_batch, args.end_batch + 1)]
     else:
         if args.end_batch is not None:
             parser.error("--end-batch requires --start-batch")

@@ -190,3 +190,21 @@ def test_run_range_starts_the_next_batch_while_a_slow_episode_is_still_running(t
     assert pipeline.run_range(["batch_0000001", "batch_0000002"], args, FakeClient()) == 0
     assert time.monotonic() - began < 2
     assert ("batch_0000002", nxt) in started
+
+
+def test_main_range_accepts_integer_start_and_end_batch(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run_range(batch_ids, args, client):
+        seen["batch_ids"] = batch_ids
+        return 0
+
+    monkeypatch.setattr(pipeline, "KS3", lambda *a, **k: FakeClient())
+    monkeypatch.setattr(pipeline, "run_range", fake_run_range)
+    assert pipeline.main([
+        "--start-batch", "16", "--end-batch", "17", "--no-blur", "--workers", "2",
+        "--raw-root", str(tmp_path / "raw"), "--output-root", str(tmp_path / "out"),
+        "--report-root", str(tmp_path / "report"), "--ks3-tool", str(tmp_path / "ks3"),
+        "--ks3-config", str(tmp_path / "cfg"),
+    ]) == 0
+    assert seen["batch_ids"] == ["batch_0000016", "batch_0000017"]
