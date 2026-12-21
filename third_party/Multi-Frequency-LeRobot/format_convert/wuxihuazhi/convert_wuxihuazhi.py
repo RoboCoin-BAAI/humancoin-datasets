@@ -45,6 +45,7 @@ import csv
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -145,19 +146,84 @@ def nominal_fps(value):
     return 30
 
 
+def cpu_quota():
+    """Return the process CPU budget, preferring the cgroup quota over host nproc."""
+    cpu_max = Path("/sys/fs/cgroup/cpu.max")
+    if cpu_max.is_file():
+        quota, period = cpu_max.read_text(encoding="utf-8").split()
+        if quota != "max" and period.isdigit() and int(period) > 0:
+            return max(1, int(quota) // int(period))
+    quota_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    period_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if quota_path.is_file() and period_path.is_file():
+        quota, period = int(quota_path.read_text()), int(period_path.read_text())
+        if quota > 0 and period > 0:
+            return max(1, quota // period)
+    return max(1, os.cpu_count() or 1)
+
+
+def default_convert_threads():
+    return max(1, min(4, cpu_quota()))
+
+
+def configure_threads(threads):
+    threads = max(1, int(threads))
+    for key in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[key] = str(threads)
+    cv2.setNumThreads(threads)
+    return threads
+
+
 def video_description(path, ffprobe):
+    """Read stream headers only. Frame counts come from timestamps and the encode loop."""
     result = subprocess.run(
-        [ffprobe, "-v", "error", "-select_streams", "v:0", "-count_frames",
-         "-show_entries", "stream=nb_read_frames,width,height,codec_name,pix_fmt,avg_frame_rate",
+        [ffprobe, "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,codec_name,pix_fmt,avg_frame_rate",
          "-of", "json", str(path)],
         capture_output=True, text=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or f"ffprobe failed for {path}")
     stream = json.loads(result.stdout)["streams"][0]
     numerator, denominator = stream["avg_frame_rate"].split("/")
-    return dict(frames=int(stream["nb_read_frames"]), width=int(stream["width"]),
-                height=int(stream["height"]), codec=stream["codec_name"], pix_fmt=stream["pix_fmt"],
+    return dict(width=int(stream["width"]), height=int(stream["height"]),
+                codec=stream["codec_name"], pix_fmt=stream["pix_fmt"],
                 fps=float(numerator) / float(denominator))
+
+
+def decode_sbs_frames(source_video, ffmpeg, threads):
+    """Yield BGR side-by-side frames from ffmpeg, without an extra OpenCV decode pass."""
+    width, height = EYE_WIDTH * 2, EYE_HEIGHT
+    frame_bytes = width * height * 3
+    log = tempfile.NamedTemporaryFile(prefix="wuxihuazhi-decode-", suffix=".log", delete=False)
+    log_path = Path(log.name)
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-threads", str(max(1, int(threads))),
+        "-i", str(source_video), "-an", "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-fps_mode", "passthrough", "pipe:1",
+    ]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log)
+    try:
+        while True:
+            buffer = process.stdout.read(frame_bytes)
+            if not buffer:
+                break
+            if len(buffer) != frame_bytes:
+                raise ValueError(f"Truncated raw frame from {source_video}")
+            yield np.frombuffer(buffer, dtype=np.uint8).reshape(height, width, 3).copy()
+        log.flush()
+        stderr = log_path.read_text(errors="replace")
+        if process.wait() != 0:
+            raise RuntimeError(stderr.strip() or f"ffmpeg decode failed for {source_video}")
+    except BaseException:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
+    finally:
+        if process.stdout:
+            process.stdout.close()
+        log.close()
+        log_path.unlink(missing_ok=True)
 
 
 def pose_to_matrix(pose):
@@ -529,11 +595,9 @@ def face_blurrer(config):
     return blur
 
 
-def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg, blur=None):
+def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg, blur=None, threads=1):
     """Return face boxes blurred per eye (zeros without ``blur``)."""
-    capture = cv2.VideoCapture(str(source_video))
-    if not capture.isOpened():
-        raise ValueError(f"Cannot open video: {source_video}")
+    threads = max(1, int(threads))
     processes = {}
     logs = {}
     try:
@@ -544,7 +608,8 @@ def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg, blur
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                 "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{width}x{height}",
                 "-r", f"{fps:.8f}", "-i", "pipe:0",
-                "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18",
+                "-an", "-c:v", "libx264", "-threads", str(threads),
+                "-preset", "veryfast", "-crf", "18",
                 "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target),
             ]
             logs[eye] = target.with_suffix(".encode.log")
@@ -552,10 +617,7 @@ def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg, blur
                 command, stdin=subprocess.PIPE, stderr=logs[eye].open("wb"))
         frames = 0
         boxes = {eye: 0 for eye in targets}
-        while True:
-            ok, frame = capture.read()
-            if not ok:
-                break
+        for frame in decode_sbs_frames(source_video, ffmpeg, threads):
             if frame.shape[0] != EYE_HEIGHT or frame.shape[1] != EYE_WIDTH * 2:
                 raise ValueError(f"Unexpected SBS frame shape: {frame.shape}")
             eyes = {"left": frame[:, :EYE_WIDTH], "right": frame[:, EYE_WIDTH:]}
@@ -583,11 +645,9 @@ def write_rectified_videos(source_video, targets, maps, count, fps, ffmpeg, blur
             process.kill()
             process.wait()
         raise
-    finally:
-        capture.release()
 
 
-def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
+def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None, threads=None):
     source, output = Path(source).resolve(), Path(output).resolve()
     if output.exists():
         raise ValueError(f"Output already exists: {output}")
@@ -598,6 +658,7 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
         raise ValueError(f"Unexpected layout profile: {layout_info.get('profile')}")
     meta = json.loads((source / "meta.json").read_text(encoding="utf-8"))
     task = json.loads((source / "task.json").read_text(encoding="utf-8"))
+    threads = configure_threads(default_convert_threads() if threads is None else threads)
     rgb = video_description(source / "rgb.mp4", ffprobe)
     if rgb["width"] != EYE_WIDTH * 2 or rgb["height"] != EYE_HEIGHT:
         raise ValueError(
@@ -605,8 +666,6 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
     measured_fps = rgb["fps"]
     top_fps = nominal_fps(measured_fps)
     count, timestamps, boot, pts_ns = load_rgb_timestamps(source)
-    if count != rgb["frames"]:
-        raise ValueError(f"RGB timestamp count {count} differs from video frames {rgb['frames']}")
     head_pose, relative_head = load_head_pose(source, count, boot)
     cameras = load_camera_params(source)
     geometry = rectify_geometry(cameras)
@@ -629,11 +688,11 @@ def convert(source, output, ffprobe="ffprobe", ffmpeg="ffmpeg", privacy=None):
         }
         blur = face_blurrer(privacy) if privacy is not None else None
         face_boxes = write_rectified_videos(
-            source / "rgb.mp4", targets, geometry["maps"], count, measured_fps, ffmpeg, blur)
+            source / "rgb.mp4", targets, geometry["maps"], count, measured_fps, ffmpeg, blur, threads)
         for eye, key in CAMERAS.items():
             probed = video_description(targets[eye], ffprobe)
-            if (probed["frames"] != count or probed["width"] != EYE_WIDTH
-                    or probed["height"] != EYE_HEIGHT or abs(probed["fps"] - measured_fps) > 1e-3):
+            if (probed["width"] != EYE_WIDTH or probed["height"] != EYE_HEIGHT
+                    or abs(probed["fps"] - measured_fps) > 1e-3):
                 raise ValueError(f"{eye} rectified video does not match the source clock: {probed}")
             projection = geometry["P1"] if eye == "left" else geometry["P2"]
             features[key] = dict(
@@ -833,14 +892,17 @@ def main(argv=None):
                         help="Blur faces in both rectified views before they are encoded")
     parser.add_argument("--blur-device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--blur-threads", type=int, default=4)
+    parser.add_argument("--threads", type=int, default=0,
+                        help="Decode/encode/OpenCV threads; 0 chooses from the CPU quota")
     args = parser.parse_args(argv)
-    if args.blur_threads < 1:
-        parser.error("blur-threads must be positive")
+    if args.blur_threads < 1 or args.threads < 0:
+        parser.error("blur-threads must be positive and threads must be >= 0")
     source = args.source.expanduser().resolve()
     output = args.output_dir.expanduser().resolve()
     privacy = (privacy_config(args.face_weights, args.blur_device, args.blur_threads)
                if args.face_weights is not None else None)
-    print(json.dumps(convert(source, output, args.ffprobe, args.ffmpeg, privacy),
+    threads = args.threads or default_convert_threads()
+    print(json.dumps(convert(source, output, args.ffprobe, args.ffmpeg, privacy, threads),
                      ensure_ascii=False), flush=True)
 
 

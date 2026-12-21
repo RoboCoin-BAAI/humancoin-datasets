@@ -16,11 +16,13 @@ task, resolution, the top-level integer fps and view count, then removes that
 episode's local raw and converted directories only after its upload has been
 size-checked. When the batch finishes, successful episodes are written to
 ``final_batch_csv/batch_XXXXXXX.csv`` and uploaded under the destination root.
+``--start-batch/--end-batch`` keeps one worker pool across that inclusive
+range, so a finished episode can start the next batch immediately.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -41,7 +43,8 @@ from humancoin_datasets.download_data.wuxihuazhi.download import download_episod
 from humancoin_datasets.download_data.wuxihuazhi.inventory import (
     DESTINATION, SOURCE, default_config, default_tool, local_directory_name)
 from humancoin_datasets.upload_data.gigaai.final_batches import publish
-from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
+from humancoin_datasets.upload_data.ks3 import atomic_json, prefix
+from humancoin_datasets.upload_data.wuxihuazhi.ks3 import WuxihuazhiKS3 as KS3
 from humancoin_datasets.upload_data.wuxihuazhi.run import UPLOAD_EXCLUDE, from_records, plan as upload_plan
 from humancoin_datasets.video_privacy_blur.batch import sha256
 
@@ -70,6 +73,35 @@ def batch_lock(path):
     with path.open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
+
+
+@contextmanager
+def batch_locks(report_root, batch_ids):
+    with ExitStack() as stack:
+        for batch_id in batch_ids:
+            stack.enter_context(batch_lock(report_root / batch_id / ".lock"))
+        yield
+
+
+def cpu_quota():
+    cpu_max = Path("/sys/fs/cgroup/cpu.max")
+    if cpu_max.is_file():
+        quota, period = cpu_max.read_text(encoding="utf-8").split()
+        if quota != "max" and period.isdigit() and int(period) > 0:
+            return max(1, int(quota) // int(period))
+    quota_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+    period_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+    if quota_path.is_file() and period_path.is_file():
+        quota, period = int(quota_path.read_text()), int(period_path.read_text())
+        if quota > 0 and period > 0:
+            return max(1, quota // period)
+    return max(1, os.cpu_count() or 1)
+
+
+def bind_batch(args, batch_id):
+    bound = argparse.Namespace(**vars(args))
+    bound.batch_id = batch_id
+    return bound
 
 
 def episode_identity(uri):
@@ -125,7 +157,8 @@ def run_logged_stage(stage, args, raw, converted, stream):
     if stage == "convert":
         print(f"{name}: convert", file=stream, flush=True)
         arguments = [args.python, CONVERT, "--source", raw, "--output-dir", converted,
-                     "--ffprobe", args.ffprobe, "--ffmpeg", args.ffmpeg]
+                     "--ffprobe", args.ffprobe, "--ffmpeg", args.ffmpeg,
+                     "--threads", args.convert_threads]
         if args.face_weights is not None:
             arguments += ["--face-weights", args.face_weights, "--blur-device", args.blur_device,
                           "--blur-threads", args.blur_threads]
@@ -244,6 +277,7 @@ def run_batch(paths, args, client, report):
 
 
 def fetch_batch_csv(args, client, report):
+    report.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=report) as temporary:
         csv = Path(temporary) / (args.batch_id + ".csv")
         uri = args.source + "batch_csv/" + csv.name
@@ -256,9 +290,76 @@ def fetch_batch_csv(args, client, report):
     return paths
 
 
+def prepare_batches(args):
+    batches = args.raw_root / "batches"
+    if not (batches / "inventory.json").exists():
+        command([args.python, "-m", "humancoin_datasets.download_data.wuxihuazhi.inventory",
+                 "--source", args.source, "--ks3-tool", args.ks3_tool, "--ks3-config", args.ks3_config,
+                 "--output-dir", batches])
+    command([args.python, "-m", "humancoin_datasets.upload_data.base.upload_batches",
+             "--csv-dir", batches, "--destination", args.source,
+             "--ks3-tool", args.ks3_tool, "--ks3-config", args.ks3_config])
+
+
+def finish_batch(batch_id, results, args, client, report):
+    rows = from_records(report)
+    if rows:
+        publish(rows, batch_id, args.destination, args.report_root / "final_batch_csv", client)
+    return int(any(result.get("status") != "done" for result in results))
+
+
+def run_range(batch_ids, args, client):
+    jobs = []
+    reports = {}
+    failed = []
+    for batch_id in batch_ids:
+        report = args.report_root / batch_id
+        bound = bind_batch(args, batch_id)
+        try:
+            paths = fetch_batch_csv(bound, client, report)
+        except Exception as error:
+            print(f"FAILED {batch_id}: fetch: {error}", flush=True)
+            failed.append(batch_id)
+            continue
+        reports[batch_id] = dict(report=report, paths=paths, results=[], remaining=len(paths))
+        jobs.extend((batch_id, uri) for uri in paths)
+    if jobs:
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            futures = {}
+            for batch_id, uri in jobs:
+                bound = bind_batch(args, batch_id)
+                futures[pool.submit(process_episode, uri, bound, client, reports[batch_id]["report"])] = (
+                    batch_id, uri)
+            for future in as_completed(futures):
+                batch_id, uri = futures[future]
+                report = reports[batch_id]["report"]
+                try:
+                    result = future.result()
+                except Exception as error:
+                    label = local_directory_name(uri) or hashlib.sha256(uri.encode()).hexdigest()[:16]
+                    result = dict(episode=label, status="failed", error=str(error))
+                    atomic_json(report / (label + "_error.json"), result)
+                state = reports[batch_id]
+                state["results"].append(result)
+                state["remaining"] -= 1
+                atomic_json(report / "summary.json", dict(
+                    batch=batch_id, total=len(state["paths"]), processed=len(state["results"]),
+                    done=sum(item.get("status") == "done" for item in state["results"]),
+                    results=state["results"]))
+                if state["remaining"] == 0:
+                    if finish_batch(batch_id, state["results"], args, client, report):
+                        failed.append(batch_id)
+                    print(f"=== {batch_id}: done ===", flush=True)
+    print(f"Batches with errors: {failed}", flush=True)
+    return int(bool(failed))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--batch-id", required=True, type=batch_name)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--batch-id", type=batch_name)
+    selection.add_argument("--start-batch", type=int)
+    parser.add_argument("--end-batch", type=int)
     parser.add_argument("--source", default=SOURCE)
     parser.add_argument("--destination", default=DESTINATION)
     parser.add_argument("--raw-root", type=Path, default=Path.home() / "data/wuxihuazhi")
@@ -273,6 +374,8 @@ def main(argv=None):
     parser.add_argument("--no-blur", action="store_true", help="Convert without face blur")
     parser.add_argument("--blur-device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--blur-threads", type=int, default=4)
+    parser.add_argument("--convert-threads", type=int, default=0,
+                        help="Threads per convert process; 0 splits the CPU quota across workers")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--retry-once", action="store_true",
@@ -288,8 +391,16 @@ def main(argv=None):
     parser.add_argument("--prepare-batches", action="store_true",
                         help="Generate and upload missing batch inventories before processing")
     args = parser.parse_args(argv)
-    if args.workers < 1 or args.blur_threads < 1 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
-        parser.error("workers, blur-threads and sample-fps must be positive")
+    if args.workers < 1 or args.blur_threads < 1 or args.convert_threads < 0 or not math.isfinite(args.sample_fps) or args.sample_fps <= 0:
+        parser.error("workers, blur-threads and sample-fps must be positive; convert-threads must be >= 0")
+    if args.start_batch is not None:
+        if args.end_batch is None or not 1 <= args.start_batch <= args.end_batch:
+            parser.error("Require 1 <= --start-batch <= --end-batch")
+        batch_ids = [batch_name(index) for index in range(args.start_batch, args.end_batch + 1)]
+    else:
+        if args.end_batch is not None:
+            parser.error("--end-batch requires --start-batch")
+        batch_ids = [args.batch_id]
     for name in ("raw_root", "output_root", "report_root", "ks3_tool", "ks3_config"):
         setattr(args, name, getattr(args, name).expanduser().resolve())
     if args.no_blur:
@@ -298,24 +409,22 @@ def main(argv=None):
         args.face_weights = args.face_weights.expanduser().resolve(strict=True)
         args.weights_sha256 = sha256(args.face_weights)
     args.source, args.destination = prefix(args.source), prefix(args.destination)
+    if args.convert_threads == 0:
+        args.convert_threads = max(1, cpu_quota() // args.workers)
+    client = KS3(args.ks3_tool, args.ks3_config)
+    if args.start_batch is not None:
+        with batch_locks(args.report_root, batch_ids):
+            if args.prepare_batches:
+                prepare_batches(args)
+            return run_range(batch_ids, args, client)
+    args.batch_id = batch_ids[0]
     report = args.report_root / args.batch_id
     with batch_lock(report / ".lock"):
-        client = KS3(args.ks3_tool, args.ks3_config)
         if args.prepare_batches:
-            batches = args.raw_root / "batches"
-            if not (batches / "inventory.json").exists():
-                command([args.python, "-m", "humancoin_datasets.download_data.wuxihuazhi.inventory",
-                         "--source", args.source, "--ks3-tool", args.ks3_tool, "--ks3-config", args.ks3_config,
-                         "--output-dir", batches])
-            command([args.python, "-m", "humancoin_datasets.upload_data.base.upload_batches",
-                     "--csv-dir", batches, "--destination", args.source,
-                     "--ks3-tool", args.ks3_tool, "--ks3-config", args.ks3_config])
+            prepare_batches(args)
         paths = fetch_batch_csv(args, client, report)
         results = run_batch(paths, args, client, report)
-        rows = from_records(report)
-        if rows:
-            publish(rows, args.batch_id, args.destination, args.report_root / "final_batch_csv", client)
-        return int(any(result.get("status") != "done" for result in results))
+        return finish_batch(args.batch_id, results, args, client, report)
 
 
 if __name__ == "__main__":

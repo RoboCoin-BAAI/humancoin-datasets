@@ -1,6 +1,8 @@
 import argparse
 import json
 from pathlib import Path
+import threading
+import time
 
 import pytest
 
@@ -99,8 +101,9 @@ class FakeClient:
 def make_args(tmp_path):
     return argparse.Namespace(
         batch_id="batch_0000001", raw_root=tmp_path / "raw", output_root=tmp_path / "out",
-        destination="ks3://bucket/out/", model="m", sample_fps=1.0, retry_once=False,
-        weights_sha256="w", face_weights=Path("weights.pt"), delete_local=True)
+        report_root=tmp_path / "report", destination="ks3://bucket/out/", model="m",
+        sample_fps=1.0, retry_once=False, weights_sha256="w", face_weights=Path("weights.pt"),
+        delete_local=True, workers=2, convert_threads=1, source="ks3://bucket/wuxihuazhi/")
 
 
 def test_process_episode_runs_stages_uploads_and_cleans_up(tmp_path, monkeypatch):
@@ -151,3 +154,39 @@ def test_process_episode_rejects_changed_settings(tmp_path, monkeypatch):
     args.weights_sha256 = "other"
     with pytest.raises(ValueError, match="different settings"):
         pipeline.process_episode(EPISODE, args, FakeClient(), report)
+
+
+def test_run_range_starts_the_next_batch_while_a_slow_episode_is_still_running(tmp_path, monkeypatch):
+    args = make_args(tmp_path)
+    first = "ks3://bucket/wuxihuazhi/cloud-packages/143424/365af084-70c1-4263-8451-6755c2a0f259/episode_000001/"
+    slow = "ks3://bucket/wuxihuazhi/cloud-packages/143424/365af084-70c1-4263-8451-6755c2a0f259/episode_000002/"
+    nxt = "ks3://bucket/wuxihuazhi/cloud-packages/143424/365af084-70c1-4263-8451-6755c2a0f259/episode_000003/"
+    started = []
+    release_slow = threading.Event()
+    next_started = threading.Event()
+
+    def fetch(bound, client, report):
+        report.mkdir(parents=True, exist_ok=True)
+        return {
+            "batch_0000001": [first, slow],
+            "batch_0000002": [nxt],
+        }[bound.batch_id]
+
+    def process(uri, bound, client, report):
+        started.append((bound.batch_id, uri))
+        if uri == slow:
+            assert next_started.wait(2), "next batch did not start while the slow episode was running"
+            release_slow.set()
+        if uri == nxt:
+            next_started.set()
+            release_slow.wait(2)
+        return dict(episode=pipeline.episode_identity(uri), status="done")
+
+    monkeypatch.setattr(pipeline, "fetch_batch_csv", fetch)
+    monkeypatch.setattr(pipeline, "process_episode", process)
+    monkeypatch.setattr(pipeline, "from_records", lambda report: [("src", "dst")])
+    monkeypatch.setattr(pipeline, "publish", lambda *a, **k: None)
+    began = time.monotonic()
+    assert pipeline.run_range(["batch_0000001", "batch_0000002"], args, FakeClient()) == 0
+    assert time.monotonic() - began < 2
+    assert ("batch_0000002", nxt) in started

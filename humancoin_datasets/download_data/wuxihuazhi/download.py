@@ -17,7 +17,8 @@ from urllib.parse import urlsplit
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.wuxihuazhi.inventory import (
     REQUIRED_FILES, SOURCE, default_config, default_tool, local_directory_name)
-from humancoin_datasets.upload_data.ks3 import KS3, prefix
+from humancoin_datasets.upload_data.ks3 import prefix
+from humancoin_datasets.upload_data.wuxihuazhi.ks3 import WuxihuazhiKS3 as KS3
 
 OPTIONAL_FILES = ("audio.m4a", "derived/audio_timing.json")
 

@@ -1,7 +1,6 @@
 """Run one wuxihuazhi batch or an inclusive range, retaining per-batch pipeline reports."""
 
 import argparse
-from datetime import datetime
 from pathlib import Path
 import subprocess
 import sys
@@ -21,17 +20,11 @@ def main():
         parser.error("Require 1 <= start-batch <= end-batch")
     if any(arg.split("=", 1)[0] == "--batch-id" for arg in pipeline_args):
         parser.error("Do not combine --batch-id with a batch range")
-    failed = []
-    for batch in range(args.start_batch, args.end_batch + 1):
-        print(f"=== batch {batch}: start {datetime.now().isoformat()} ===", flush=True)
-        result = subprocess.call([
-            sys.executable, "-u", str(pipeline), "--batch-id", str(batch), *pipeline_args,
-        ])
-        print(f"=== batch {batch}: exit {result} {datetime.now().isoformat()} ===", flush=True)
-        if result:
-            failed.append(batch)
-    print(f"Batches with errors: {failed}", flush=True)
-    return int(bool(failed))
+    return subprocess.call([
+        sys.executable, "-u", str(pipeline),
+        "--start-batch", str(args.start_batch), "--end-batch", str(args.end_batch),
+        *pipeline_args,
+    ])
 
 
 if __name__ == "__main__":
