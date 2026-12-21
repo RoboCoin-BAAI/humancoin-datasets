@@ -3,6 +3,7 @@ __pycache__/
 
 # ks3util resume state; local download progress only
 .ks3util_checkpoint/
+ks3util_output/
 
 # Local runtime logs and downloaded model weights
 logs/
