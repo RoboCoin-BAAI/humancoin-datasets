@@ -13,7 +13,7 @@ from humancoin_datasets.upload_data.ks3 import KS3, atomic_json
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
 
 
-def validate(session, ffmpeg, gaze_python, gaze_root, report_dir):
+def validate(session, ffmpeg, gaze_python, gaze_root, report_dir, *, skip_depth=False, require_stereo_hands=False):
     import numpy as np
     import pyarrow.parquet as pq
     from humancoin_datasets.lerobot_fast_foundation_depth.base.depth_video import read_episode_depth
@@ -30,21 +30,27 @@ def validate(session, ffmpeg, gaze_python, gaze_root, report_dir):
         count = len(times)
         if not count:
             raise ValueError('Empty source timestamps')
-        depth_dir = session / 'annotation' / episode.parent.name / 'observation.images.depth_head_left_rectified' / episode.name
-        depth = json.loads((depth_dir / 'lerobot_depth.json').read_text())
-        if depth.get('camera_feature') != camera or depth.get('processed_frames') != list(range(count)):
-            raise ValueError('Depth does not cover all left-camera frames')
-        frames = 0
-        with closing(read_episode_depth(depth_dir, ffmpeg=ffmpeg)) as reader:
-            for array in reader:
-                if array.ndim != 2:
-                    raise ValueError('Invalid decoded depth shape')
-                frames += 1
-        if frames != count:
-            raise ValueError(f'Depth decoded frame count mismatch: {frames}/{count}')
+        if not skip_depth:
+            depth_dir = session / 'annotation' / episode.parent.name / 'observation.images.depth_head_left_rectified' / episode.name
+            depth = json.loads((depth_dir / 'lerobot_depth.json').read_text())
+            if depth.get('camera_feature') != camera or depth.get('processed_frames') != list(range(count)):
+                raise ValueError('Depth does not cover all left-camera frames')
+            frames = 0
+            with closing(read_episode_depth(depth_dir, ffmpeg=ffmpeg)) as reader:
+                for array in reader:
+                    if array.ndim != 2:
+                        raise ValueError('Invalid decoded depth shape')
+                    frames += 1
+            if frames != count:
+                raise ValueError(f'Depth decoded frame count mismatch: {frames}/{count}')
         for feature in ['observation.hand_left_points', 'observation.hand_right_points', 'eye_gaze_predict']:
             if feature not in info['features']:
                 raise ValueError(f'Unregistered feature: {feature}')
+            if require_stereo_hands and feature != 'eye_gaze_predict':
+                meta = info['features'][feature]
+                if (meta.get('method') != 'stereo_hand_tracking' or meta.get('unit') != 'meter'
+                        or meta.get('coordinate_frame') != camera):
+                    raise ValueError(f'Expected stereo hand points in left camera meters: {feature}')
             table = pq.read_table(episode / (feature + '.parquet'))
             expected = 2 if feature == 'eye_gaze_predict' else 63
             names = info['features'][feature]['names']
@@ -82,7 +88,11 @@ def main(argv=None):
     parser.add_argument('--ks3-config', default='/opt/ks3/ks3util-config-team')
     parser.add_argument('--apply', action='store_true', help='Generate readme and upload; otherwise only run checks')
     parser.add_argument('--delete-local', action='store_true', help='Delete verified datasets after publishing the batch CSV')
+    parser.add_argument('--skip-depth', action='store_true')
+    parser.add_argument('--require-stereo-hands', action='store_true')
     args = parser.parse_args(argv)
+    if args.skip_depth and not args.require_stereo_hands:
+        parser.error('--skip-depth requires --require-stereo-hands')
     if args.delete_local and not args.apply:
         parser.error('--delete-local requires --apply')
     root = args.data_root.expanduser().resolve()
@@ -91,6 +101,9 @@ def main(argv=None):
     report_dir = root / 'publish_reports' / args.batch_id
     report_dir.mkdir(parents=True, exist_ok=True)
     results, published = [], []
+    if args.require_stereo_hands:
+        report_dir /= 'stereo_only' if args.skip_depth else 'stereo_with_depth'
+        report_dir.mkdir(exist_ok=True)
     previous_report = report_dir / 'report.json'
     if previous_report.exists():
         allowed = {(row['original_path'], row['final_path']) for row in rows}
@@ -111,7 +124,8 @@ def main(argv=None):
         per_item = report_dir / row['local_name']
         per_item.mkdir(exist_ok=True)
         try:
-            result['checks'] = validate(session, args.ffmpeg, args.gaze_python, args.gaze_root.resolve(), per_item)
+            result['checks'] = validate(session, args.ffmpeg, args.gaze_python, args.gaze_root.resolve(), per_item,
+                                        skip_depth=args.skip_depth, require_stereo_hands=args.require_stereo_hands)
             if args.apply:
                 atomic_json(session / 'meta/readme.json', build(session, 'L1'))
                 result['upload'] = client.upload_directory(session, row['final_path'],
