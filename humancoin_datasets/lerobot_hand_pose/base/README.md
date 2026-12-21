@@ -1,4 +1,33 @@
-# Calibrated hand estimation and depth anchoring
+# Hand estimation
+
+## Orion-S from rectified stereo
+
+From the repository root, after restoring the two Orion-S weights, run
+
+```bash
+/opt/orion/bin/python -m humancoin_datasets.lerobot_hand_pose.base.run_orion \
+  --source "$HOME/data/jingdong_gpu/batch_0000001" --device cuda:0
+```
+
+Use a session or batch directory. The default weights live in
+`third_party/orion/weights`. Override with `--weights DIR` or
+`ORION_WEIGHTS_DIR`. Use `--dry-run` to check paths, calibration and paired
+timestamp tables without decoding videos or loading weights.
+
+Both rectified videos must match the paired timestamp rows. Orion uses the
+two camera matrices and baseline in meters from the dataset manifest.
+It fits the stereo tracks internally without reading depth maps or applying
+wrist-depth translation. Each window keeps 64 center frames and uses up to
+8 context frames on either side. Reduce `--window` to lower host memory use.
+Temporal state restarts per window, so results can differ from full-clip fitting.
+
+The runner writes `observation.hand_left_points.parquet` and
+`observation.hand_right_points.parquet` in each episode and registers
+them in `meta/info.json`. Each row holds 21 XYZ joints in rectified left-camera
+meters, with nulls for invalid hands. These are the standard hand features.
+Existing hand point files are replaced by default. Use `--no-overwrite` to reject conflicts. Raw features are untouched.
+
+## Calibrated hand estimation and depth anchoring
 
 Run with the hand model's Python environment:
 

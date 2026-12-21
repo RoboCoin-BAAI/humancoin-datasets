@@ -160,7 +160,8 @@ def fps_of(info: dict | None) -> float:
     if not info:
         return 30.0
     try:
-        fps = float(info.get('fps', 30.0))
+        gaze = (info.get('features') or {}).get(FEATURE_KEY) or {}
+        fps = float(gaze.get('fps', info.get('fps', 30.0)))
     except (TypeError, ValueError):
         return 30.0
     return fps if fps > 0 else 30.0

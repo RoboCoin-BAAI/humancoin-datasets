@@ -1,0 +1,4 @@
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.7.0+cu128
+numpy>=1.26,<3
+pyarrow>=18

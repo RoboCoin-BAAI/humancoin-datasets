@@ -37,6 +37,10 @@ def commands(args, batch):
              '--workers-per-gpu', args.hand_workers_per_gpu,
              '--window-batch-size', args.hand_window_batch_size, '--precision', args.hand_precision,
              '--ffmpeg', args.ffmpeg]
+    if args.hand_model == 'orion':
+        hands = [args.orion_python, '-u', '-m', 'humancoin_datasets.lerobot_hand_pose.base.run_orion',
+                 '--source', source, '--gpus', args.gpu, '--workers-per-gpu', args.hand_workers_per_gpu,
+                 '--batch-size', args.hand_window_batch_size]
     gaze = [args.gaze_python, '-u', args.gaze_root / 'scripts/predict_l1.py',
             '--root', args.data_root, '--batch', batch, '--gpu-ids', args.gpu,
             '--workers', args.gaze_workers, '--steps', args.gaze_steps]
@@ -47,11 +51,16 @@ def commands(args, batch):
               '--apply']
     if args.delete_local:
         upload.append('--delete-local')
+    if args.hand_model == 'orion':
+        upload.append('--require-stereo-hands')
+    if args.skip_depth:
+        upload.append('--skip-depth')
     return {
         'download': [args.python, '-u', '-m', 'humancoin_datasets.download_data_gpu.base.batch',
                      '--source', args.source, '--batch-id', batch, '--output-dir', args.data_root,
                      '--jobs', args.jobs, '--ks3-tool', args.ks3_tool, '--ks3-config', args.ks3_config],
-        'depth': depth, 'hand': hands, 'gaze': gaze,
+        **({} if args.skip_depth else {'depth': depth}),
+        'hand': hands, 'gaze': gaze,
         'gaze_check': [args.gaze_python, args.gaze_root / 'scripts/check_gaze.py',
                        '--root', args.data_root, '--batch', batch],
         'gaze_align': [args.gaze_python, args.gaze_root / 'scripts/check_gaze_align.py',
@@ -133,7 +142,7 @@ def run_batch(args, batch, selected=None):
             atomic_json(path, state)
             if result.returncode:
                 print(f'FAILED {batch}: {stage}; see {logfile}', flush=True)
-                if stage == 'download':
+                if stage == 'download' or args.hand_model == 'orion':
                     break
                 # Later stages handle instances independently; publication verifies every instance.
         state['status'] = ('done' if all(stages.get(k, {}).get('status') == 'done' for k in jobs)
@@ -144,7 +153,7 @@ def run_batch(args, batch, selected=None):
 
 def overlapped(args, batches):
     """Bound transfers to one prefetched batch and one publishing batch."""
-    compute = ('depth', 'hand', 'gaze', 'gaze_check', 'gaze_align')
+    compute = tuple(k for k in commands(args, batches[0]) if k not in ('download', 'publish'))
     failed = set()
     def execute(batch, selected):
         try:
@@ -164,6 +173,8 @@ def overlapped(args, batches):
                 break
             if not execute(batch, compute):
                 failed.add(batch)
+                if args.hand_model == 'orion':
+                    break
             if publishing is not None:
                 old_batch, future = publishing
                 if not future.result():
@@ -190,6 +201,9 @@ def main():
     p.add_argument('--report-root', type=Path, default=Path.home() / 'logs/jingdong_gpu')
     p.add_argument('--python', default='/opt/ego/bin/python')
     p.add_argument('--hand-python', default='/opt/ego-hands/bin/python')
+    p.add_argument('--hand-model', choices=['ego', 'orion'], default='ego')
+    p.add_argument('--orion-python', default='/opt/orion/bin/python')
+    p.add_argument('--skip-depth', action='store_true', help='Skip depth generation and validation with Orion')
     p.add_argument('--gaze-python', default='/opt/gaze/bin/python')
     p.add_argument('--gpu', default='0', help='Physical GPU IDs for all stages, e.g. 0,1,2')
     p.add_argument('--jobs', type=int, default=16)
@@ -220,6 +234,8 @@ def main():
     p.add_argument('--overlap-transfers', action=argparse.BooleanOptionalAction, default=True,
                    help='Prefetch next batch and publish previous batch during GPU processing')
     args = p.parse_args()
+    if args.skip_depth and args.hand_model != 'orion':
+        p.error('--skip-depth requires --hand-model orion')
     if args.batch_id:
         if args.start_batch is not None or args.end_batch is not None:
             p.error('Use --batch-id or a batch range')

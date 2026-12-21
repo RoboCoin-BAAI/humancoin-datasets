@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+/data/
+/outputs/
+*.parquet
+*.parquet.bak
+*.npy
+*.npz
+*.pt
+!/checkpoints/v12_epoch105.pt

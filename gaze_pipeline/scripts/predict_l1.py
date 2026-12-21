@@ -286,11 +286,8 @@ def gaze_feature_spec(fps: float, video_key: str) -> dict:
     }
 
 
-def register_gaze_feature(session_dir: str, video_key: str) -> bool:
-    """把 eye_gaze_predict 写入 meta/info.json。已有该键则不改文件。
-
-    返回是否写了磁盘。缺少 info.json 或内容不对时抛出异常。
-    """
+def register_gaze_feature(session_dir: str, video_key: str, video: str) -> bool:
+    """Register gaze using the same video clock as inference."""
     path = os.path.join(session_dir, 'meta', 'info.json')
     if not os.path.isfile(path):
         raise FileNotFoundError(f'缺少 meta/info.json: {path}')
@@ -304,14 +301,17 @@ def register_gaze_feature(session_dir: str, video_key: str) -> bool:
     features = info.get('features')
     if not isinstance(features, dict):
         raise ValueError(f'info.json 缺少 features: {path}')
+    import av
+    with av.open(str(video)) as container:
+        fps = float(container.streams.video[0].average_rate)
+    if not 0 < fps < float('inf'):
+        raise ValueError(f'Invalid video FPS: {video}')
     if FEATURE_KEY in features:
-        return False
-    fps = info.get('fps', 30.0)
-    try:
-        fps = float(fps)
-    except (TypeError, ValueError):
-        fps = 30.0
-    features[FEATURE_KEY] = gaze_feature_spec(fps, video_key)
+        if features[FEATURE_KEY].get('fps') == fps:
+            return False
+        features[FEATURE_KEY]['fps'] = fps
+    else:
+        features[FEATURE_KEY] = gaze_feature_spec(fps, video_key)
     atomic_write_json(path, info)
     print(f'登记 {FEATURE_KEY} -> {path}', flush=True)
     return True
@@ -331,7 +331,7 @@ def register_ready_episodes(episodes: list[dict]) -> None:
             video_key = next(
                 item['video_key'] for item in episodes
                 if item['session_dir'] == session_dir and item.get('video_key'))
-            register_gaze_feature(session_dir, video_key)
+            register_gaze_feature(session_dir, video_key, ep['video'])
         except Exception as e:
             err = f'{type(e).__name__}: {e}'
             print(f"登记 info.json 失败 {ep['session']}  {err}", flush=True)
@@ -1086,7 +1086,7 @@ def main(argv=None) -> int:
             ep['error'] = error
             if state == 'ok':
                 try:
-                    register_gaze_feature(ep['session_dir'], ep['video_key'])
+                    register_gaze_feature(ep['session_dir'], ep['video_key'], ep['video'])
                 except Exception as e:
                     ep['state'] = 'fail'
                     ep['on_disk'] = False
