@@ -172,7 +172,7 @@ def run_logged_stage(stage, args, raw, converted, stream):
         return
     if stage == "annotate":
         print(f"{name}: annotate", file=stream, flush=True)
-        annotate = [args.python, REPO / "third_party/argus/review/base/run.py",
+        annotate = [args.python, REPO / "scripts/wuxihuazhi/annotate.py",
                     "--data", converted / LEFT_VIDEO, "--output", converted / ANNOTATION,
                     "--model", args.model, "--sample-fps", format(args.sample_fps, "g"), "--cap", "0"]
         if args.retry_once:
@@ -379,7 +379,7 @@ def main(argv=None):
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--retry-once", action="store_true",
-                        help="Pass through to Argus Base: retry a failed paid annotation once")
+                        help="Retry a failed paid annotation once, reusing run_final labels when they exist")
     parser.add_argument("--workers", type=int, default=1,
                         help="Concurrent episodes; stages within each episode remain sequential")
     cleanup = parser.add_mutually_exclusive_group()
