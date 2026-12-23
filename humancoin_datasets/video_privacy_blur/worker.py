@@ -1,6 +1,7 @@
 """One video per process, with full input/output decode validation."""
 import json
 import math
+from humancoin_datasets.common.rgb_video import RGB_ARGS
 from pathlib import Path
 import subprocess
 import sys
@@ -101,9 +102,7 @@ def render(source, output, config, detector=None):
     try:
         encoder = subprocess.Popen(['ffmpeg', '-v', 'error', '-n', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
                                     '-s', f'{width}x{height}', '-r', source_info['rate'], '-i', 'pipe:0',
-                                    '-an', '-map_metadata', '-1', '-c:v', 'libx264', '-preset', 'fast',
-                                    '-threads', str(threads), '-crf', '18', '-pix_fmt', 'yuv420p',
-                                    '-movflags', '+faststart', str(output)], stdin=subprocess.PIPE)
+                                    '-an', '-map_metadata', '-1', '-threads', str(threads), *RGB_ARGS, str(output)], stdin=subprocess.PIPE)
         for frame, regions in temporal_frames(input_frames(), detect_faces, config.get('track_gap', 0)):
             for box, recovered in regions:
                 scale = config['scale'] * (config.get('track_scale', 1.25) if recovered else 1.)

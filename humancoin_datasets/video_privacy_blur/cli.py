@@ -1,4 +1,5 @@
 import argparse, cv2, sys
+from humancoin_datasets.common.rgb_video import RGBWriter
 from .detectors import PlateDetectorYOLO, FaceDetectorHaar, FaceDetectorYOLO
 from .blur_ops import DEFAULT_BLUR_STRENGTH, gaussian_inplace, pixelate_inplace, egoblur_inplace
 from .utils import choose_device, expand_box, nms_merge
@@ -36,9 +37,6 @@ def main():
     W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(args.output, fourcc, fps, (W, H))
-
     plate_detector = PlateDetectorYOLO(args.plate_weights, device, args.conf, args.imgsz) \
                  if args.blur_plates else None
 
@@ -59,6 +57,7 @@ def main():
     def detect_faces(frame):
         return nms_merge(face_detector(frame), iou_thresh=0.5) if face_detector else []
 
+    writer = RGBWriter(args.output, fps, (W, H))
     try:
         for frame, regions in temporal_frames(input_frames(), detect_faces, args.track_gap):
             if plate_detector:

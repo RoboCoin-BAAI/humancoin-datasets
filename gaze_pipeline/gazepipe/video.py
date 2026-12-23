@@ -61,6 +61,33 @@ def sub_indices(window_frames: int) -> np.ndarray:
     return np.round(np.linspace(0, window_frames - 1, N_INPUT_FRAMES)).astype(int)
 
 
+def read_sequential(info: VideoInfo, starts):
+    """Decode once, retaining sampled RGB frames needed by an overlapping tail."""
+    width = info.window_frames
+    indices = sub_indices(width)
+    wanted = {start + int(i) for start in starts for i in indices}
+    cache = {}
+    last = -1
+    with av.open(info.path) as container:
+        stream = container.streams.video[0]
+        tb = float(stream.time_base)
+        frames = container.decode(video=0)
+        for start in starts:
+            cache = {k: v for k, v in cache.items() if k >= start}
+            end = start + width - 1
+            while last < end:
+                frame = next(frames, None)
+                if frame is None or frame.pts is None:
+                    raise RuntimeError(f'Incomplete window @{start}: {info.path}')
+                index = round(frame.pts * tb * info.fps)
+                if index != last + 1:
+                    raise RuntimeError(f'Unexpected video frame {index} after {last}: {info.path}')
+                if index in wanted:
+                    cache[index] = frame.to_ndarray(format='rgb24')
+                last = index
+            yield np.stack([cache[start + int(i)] for i in indices])
+
+
 def read_window(info: VideoInfo, f0: int) -> np.ndarray | None:
     """读取从 f0 开始的一个窗口,返回 (16,H,W,3) uint8;窗口不完整返回 None。
 

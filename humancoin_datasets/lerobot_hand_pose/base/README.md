@@ -25,7 +25,15 @@ The runner writes `observation.hand_left_points.parquet` and
 `observation.hand_right_points.parquet` in each episode and registers
 them in `meta/info.json`. Each row holds 21 XYZ joints in rectified left-camera
 meters, with nulls for invalid hands. These are the standard hand features.
-Existing hand point files are replaced by default. Use `--no-overwrite` to reject conflicts. Raw features are untouched.
+Single-device runs replace existing hand point files by default. Batch runs
+with `--gpus` reuse stereo outputs after checking both files, their schema,
+camera, timestamps and episode indices. Pass `--overwrite` directly to
+`run_orion` after changing calibration, videos or weights. Use `--no-overwrite`
+to reject conflicts. Raw features are untouched.
+
+The default is one worker per GPU. Each worker sizes PyTorch and FFmpeg
+thread pools using CPU affinity and the container quota. Progress logs
+report completed frames, cumulative stereo FPS and process thread count.
 
 ## Calibrated hand estimation and depth anchoring
 

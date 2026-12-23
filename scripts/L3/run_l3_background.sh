@@ -13,6 +13,10 @@ if [[ $1 == --help || $1 == -h ]]; then
   exec "$python" scripts/L3/batch_pipeline.py --help
 fi
 
+if [[ -z ${DASHSCOPE_API_KEY:-} && -f $HOME/.config/humancoin/dashscope.env ]]; then
+  source "$HOME/.config/humancoin/dashscope.env"
+fi
+
 command -v "$python" >/dev/null
 mkdir -p -- "$log_dir"
 log=$(mktemp -- "$log_dir/batch_pipeline_$(date +%Y%m%d_%H%M%S)_XXXXXX.log")

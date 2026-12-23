@@ -15,7 +15,7 @@ python -m humancoin_datasets.lerobot_stereo_rectification.archebase.run `
 
 图像与手部共享同一 R/K_new，不通过重新拟合 2D 坐标处理。各流时间戳、点顺序和行数保持原样，不做插值。原始手部四元数在 R=I 时仍适用于相同光轴坐标。未来若加入真正的双目旋转校正，3D 点、关节方向和 2D 投影必须一起使用 R_left 更新。
 
-图像去畸变需要解码、重映射和重新编码；复用共享 Encoder：H264、veryfast、CRF18、4 线程、无 B 帧。不进行额外的完整解码质检。处理期间的帧数必须与源相机时间戳数量一致。
+图像去畸变需要解码、重映射和重新编码；复用共享 Encoder：H264、fast、GOP30、CRF18、4 线程、无 B 帧。不进行额外的完整解码质检。处理期间的帧数必须与源相机时间戳数量一致。
 
 输出到同一数据集，新增元信息和统计随文件一起发布；失败时保留 `.archebase-undistortion.partial-*`。已有去畸变特征时拒绝覆盖。`calibrations/archebase_undistortion.json` 保存各目 R/K_new、分辨率、标定哈希和帧数；`preview/episode_000000_hands_undistorted.jpg` 提供双手首帧叠加预览。
 

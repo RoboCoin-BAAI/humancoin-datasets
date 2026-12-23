@@ -8,6 +8,7 @@ from typing import Any
 
 import cv2
 
+from humancoin_datasets.common.rgb_video import RGB_ARGS
 from humancoin_datasets.common.video_paths import find_named_video
 
 
@@ -249,7 +250,7 @@ def cut_video(
     source_video = Path(source_video)
     if not source_video.exists():
         raise FileNotFoundError(f"Missing source video: {source_video}")
-    if codec.lower() in {"h264", "avc1", "libx264"} and shutil.which("ffmpeg"):
+    if codec.lower() in {"h264", "avc1", "libx264"}:
         return _cut_video_ffmpeg_h264(
             source_video=source_video,
             output_video=output_video,
@@ -257,8 +258,6 @@ def cut_video(
             frame_count=frame_count,
             fps=fps,
         )
-    if codec.lower() in {"h264", "avc1", "libx264"}:
-        codec = "mp4v"
     cap = cv2.VideoCapture(str(source_video))
     try:
         if not cap.isOpened():
@@ -324,16 +323,7 @@ def _cut_video_ffmpeg_h264(
         "-frames:v",
         str(int(frame_count)),
         "-an",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
+        *RGB_ARGS,
         str(output_video),
     ]
     subprocess.run(command, check=True)
