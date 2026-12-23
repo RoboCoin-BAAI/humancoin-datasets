@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+
+# ks3util resume state; local download progress only
+.ks3util_checkpoint/
+ks3util_output/
+
+# Local runtime logs and downloaded model weights
+logs/
+weights/
+/yolov8s-worldv2.pt
+
+# Build metadata and local runbooks
+*.egg-info/
+humancoin_datasets.egg-info/
+本地运行命令.txt
+服务器运行命令.txt
