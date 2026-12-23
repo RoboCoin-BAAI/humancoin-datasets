@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .run_orion import publish, track
+from .run_orion import complete, publish, thread_plan, track
 
 
 class Video:
@@ -30,6 +30,10 @@ class Video:
 
 
 class StereoTest(unittest.TestCase):
+    def test_thread_plan(self):
+        self.assertEqual(thread_plan(45, 4), (4, 2))
+        self.assertEqual(thread_plan(24, 8), (1, 1))
+
     def setUp(self):
         self.manifest = dict(
             videos={s: dict(path=s) for s in ("left", "right")},
@@ -66,6 +70,11 @@ class StereoTest(unittest.TestCase):
             self.assertEqual(table.shape, (9, 65))
             self.assertTrue(table["timestamp"].equals(times["timestamp"]))
             self.assertTrue(all(col[2].as_py() is None for col in table.columns[2:]))
+            features = json.loads(info.read_text())["features"]
+            self.assertTrue(complete(episode, features, "cam", times))
+            self.assertFalse(complete(episode, features, "cam", times.slice(1)))
+            old.write_bytes(b"truncated")
+            self.assertFalse(complete(episode, features, "cam", times))
 
     def test_video_length_mismatch(self):
         for length in (8, 10):

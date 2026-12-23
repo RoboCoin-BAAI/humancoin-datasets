@@ -139,6 +139,7 @@ def encode_rectified(source, target, selected, maps, input_size, size, fps, ffmp
         command = [ffmpeg, "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgr24",
                    "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "pipe:0",
                    "-an", "-c:v", "libx264", "-threads", "4", "-preset", "fast",
+                   "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-bf", "0",
                    "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target)]
         with subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
             count = 0

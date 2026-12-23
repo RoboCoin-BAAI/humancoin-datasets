@@ -56,10 +56,12 @@ def rectify_video(source, target, maps, count, fps, ffmpeg):
     capture = cv2.VideoCapture(str(source))
     if not capture.isOpened():
         raise ValueError(f"Cannot open video: {source}")
+    # Keep both eyes on the same 30-frame keyframe grid regardless of scene cuts.
     command = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "2160x2160",
                "-r", str(fps), "-i", "pipe:0", "-an", "-c:v", "libx264",
                "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+               "-g", "30", "-keyint_min", "30", "-sc_threshold", "0", "-bf", "0",
                "-movflags", "+faststart", str(target)]
     log = target.with_suffix(".encode.log")
     try:

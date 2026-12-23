@@ -11,7 +11,7 @@ from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 HEADERS = ('原始数据路径', '最终数据路径')
 
 
-def read_mapping(path, root):
+def read_mapping(path, root, *, skip_file=None):
     rows = []
     seen_sources, seen_names = set(), set()
     with Path(path).open(encoding='utf-8-sig', newline='') as stream:
@@ -37,6 +37,18 @@ def read_mapping(path, root):
             seen_sources.add(source)
             seen_names.add(name)
             rows.append(dict(original_path=source, final_path=final, local_name=name))
+    # Local, batch-specific exclusions shared by download and publication.
+    # Match complete destination URIs and keep the original CSV intact.
+    skip_file = skip_file or Path(path).with_suffix('.skip.txt')
+    if skip_file.is_file():
+        excluded = {prefix(line.strip()) for line in skip_file.read_text(encoding='utf-8').splitlines()
+                    if line.strip()}
+        unknown = excluded - {row['final_path'] for row in rows}
+        if unknown:
+            raise ValueError(f'Unmatched exclusions in {skip_file}: {sorted(unknown)}')
+        for uri in sorted(excluded):
+            print(f'Skipping by local exclusion: {uri}', flush=True)
+        rows = [row for row in rows if row['final_path'] not in excluded]
     if not rows:
         raise ValueError('Final CSV has no successful datasets')
     return rows
@@ -68,7 +80,7 @@ def main(argv=None):
         if len(matches) != 1:
             raise ValueError(f'Expected one final batch CSV: {uri}')
         client.download(dict(matches[0], source_uri=uri), path)
-        rows = read_mapping(path, root)
+        rows = read_mapping(path, root, skip_file=csv_dir / (args.batch_id + '.skip.txt'))
         path.replace(csv_dir / path.name)
     batch_dir = output / args.batch_id
     downloader = KS3Downloader(batch_dir, args.ks3_tool, args.ks3_config, args.jobs)

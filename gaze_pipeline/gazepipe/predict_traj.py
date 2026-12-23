@@ -9,7 +9,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from gazepipe.export import clip_to_frame, write_parquet, write_pixel_table
-from gazepipe.video import VideoInfo, iter_windows, read_window
+from gazepipe.video import VideoInfo, iter_windows, read_window, read_sequential
 
 MODE_FULL = 'full'
 MODE_FILL_TAIL = 'fill_tail'
@@ -57,26 +57,6 @@ def _run_window(pred, info: VideoInfo, f0: int) -> np.ndarray:
     return pred.predict_window(frames, info)
 
 
-def _fill_tail_norm(pred, info: VideoInfo, traj: np.ndarray) -> int:
-    """对 traj 中仍为 NaN 的尾段，用对齐视频末尾的窗填补。返回补写帧数。"""
-    n = int(info.n_frames)
-    w = info.window_frames
-    if n <= 0 or w <= 0 or n < w:
-        return 0
-    missing = ~np.isfinite(traj[:n]).all(axis=1)
-    if not missing.any():
-        return 0
-    tail0 = n - w
-    pred_win = _run_window(pred, info, tail0)
-    filled = 0
-    for i in range(w):
-        g = tail0 + i
-        if missing[g]:
-            traj[g] = pred_win[i]
-            filled += 1
-    return filled
-
-
 def predict_full(pred, info: VideoInfo) -> tuple[np.ndarray, dict]:
     """全量：不重叠整窗 + 末窗补缺口。返回 (norm traj, stats)。"""
     starts = body_starts(info)
@@ -85,9 +65,13 @@ def predict_full(pred, info: VideoInfo) -> tuple[np.ndarray, dict]:
     n = int(info.n_frames)
     w = info.window_frames
     traj = np.full((n, 2), np.nan, np.float32)
-    for f0 in starts:
-        traj[f0:f0 + w] = _run_window(pred, info, f0)
-    tail_filled = _fill_tail_norm(pred, info, traj)
+    tail_filled = n - (starts[-1] + w)
+    windows = starts + ([n - w] if tail_filled else [])
+    for f0, frames in zip(windows, read_sequential(info, windows)):
+        values = pred.predict_window(frames, info)
+        # Only publish the uncovered suffix of the overlapping final window.
+        length = tail_filled if tail_filled and f0 == n - w else w
+        traj[f0 + w - length:f0 + w] = values[-length:]
     return traj, {
         'mode': MODE_FULL,
         'windows': len(starts) + (1 if tail_filled else 0),

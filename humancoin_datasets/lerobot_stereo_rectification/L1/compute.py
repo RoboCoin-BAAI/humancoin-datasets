@@ -9,6 +9,7 @@ import subprocess
 import shutil
 from uuid import uuid4
 
+from humancoin_datasets.common.rgb_video import RGB_ARGS
 from humancoin_datasets.lerobot_headband_integrity.common import Context
 
 
@@ -79,7 +80,7 @@ def crop_roi(actual, calibrated, allow_center_crop=True):
 
 
 class Encoder:
-    def __init__(self, path, size, fps, ffmpeg, *, preset="medium", threads=2, log_path=None):
+    def __init__(self, path, size, fps, ffmpeg, *, threads=2, log_path=None):
         w, h = size
         path.parent.mkdir(parents=True, exist_ok=True)
         log_path = Path(log_path) if log_path is not None else path.with_suffix(".ffmpeg.log")
@@ -89,8 +90,7 @@ class Encoder:
         try:
             self.process = subprocess.Popen([ffmpeg, "-nostdin", "-v", "error", "-f", "rawvideo",
                 "-pix_fmt", "bgr24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
-                "-an", "-c:v", "libx264", "-preset", preset, "-threads", str(threads), "-crf", "18", "-bf", "0", "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart", str(path)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.log)
+                "-an", "-threads", str(threads), *RGB_ARGS, str(path)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self.log)
         except BaseException:
             self.log.close()
             raise

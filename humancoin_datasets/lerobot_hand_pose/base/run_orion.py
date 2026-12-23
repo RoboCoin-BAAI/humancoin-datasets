@@ -6,6 +6,14 @@ import multiprocessing
 import os
 from pathlib import Path
 import tempfile
+import time
+
+# Set native pool sizes before importing NumPy, OpenCV or PyTorch in spawned workers.
+if __name__ in ("__main__", "__mp_main__"):
+    for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS",
+                "NUMEXPR_NUM_THREADS", "BLIS_NUM_THREADS"):
+        os.environ[key] = "1"
+    os.environ["OPENCV_FFMPEG_THREADS"] = "1"
 
 import cv2
 import numpy as np
@@ -23,9 +31,55 @@ def matrix(k):
     return np.array([[k["fx"], 0, k["cx"]], [0, k["fy"], k["cy"]], [0, 0, 1]], float)
 
 
-def track(tracker, manifest, count, fps, window, overlap):
+def cpu_limit():
+    limits = [len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1]
+    root = Path("/sys/fs/cgroup")
+    for folder in (root, root / "cpu", root / "cpu,cpuacct"):
+        try:
+            if (folder / "cpu.max").is_file():
+                quota, period = (folder / "cpu.max").read_text().split()
+            else:
+                quota = (folder / "cpu.cfs_quota_us").read_text()
+                period = (folder / "cpu.cfs_period_us").read_text()
+            if quota != "max" and int(quota) > 0:
+                limits.append(max(1, int(quota) // int(period)))
+        except (OSError, ValueError, ZeroDivisionError):
+            continue
+    return min(limits)
+
+
+def thread_plan(cpus, workers):
+    budget = max(1, cpus * 4 // (5 * workers))
+    decoder = min(2, max(1, budget // 4))
+    return min(4, max(1, budget - 2 * decoder - 1)), decoder
+
+
+def complete(episode, features, camera, times):
+    for side in ("left", "right"):
+        key = f"observation.hand_{side}_points"
+        meta = features.get(key, {})
+        if (meta.get("method") != "stereo_hand_tracking" or meta.get("names") != COLUMNS
+                or meta.get("unit") != "meter" or meta.get("coordinate_frame") != camera):
+            return False
+        try:
+            table = pq.read_table(episode / f"{key}.parquet", use_threads=False)
+            if table.column_names != ["timestamp", "episode_index", *COLUMNS]:
+                return False
+            for col, dtype in (("timestamp", pa.float64()), ("episode_index", pa.int64())):
+                if not table[col].equals(times[col].cast(dtype)):
+                    return False
+            if any(table.schema.field(k).type != pa.float32() for k in COLUMNS):
+                return False
+        except (OSError, pa.ArrowInvalid):
+            return False
+    return True
+
+
+def track(tracker, manifest, count, fps, window, overlap, decoder=1, label=None):
     sides = ("left", "right")
-    caps = [cv2.VideoCapture(manifest["videos"][s]["path"]) for s in sides]
+    started = time.monotonic()
+    caps = [cv2.VideoCapture(manifest["videos"][s]["path"], cv2.CAP_FFMPEG,
+                             [cv2.CAP_PROP_N_THREADS, decoder]) for s in sides]
     buffers = [[], []]
     points = np.full((count, 2, 21, 3), np.nan, np.float32)
     try:
@@ -55,6 +109,10 @@ def track(tracker, manifest, count, fps, window, overlap):
             xyz = result.joints_3d[section]
             valid = result.valid[section] & np.isfinite(xyz).all(axis=(2, 3))
             points[start:end][valid] = xyz[valid]
+            if label:
+                elapsed = time.monotonic() - started
+                threads = len(os.listdir("/proc/self/task")) if os.path.isdir("/proc/self/task") else "?"
+                print(f"{label} {end}/{count} fps={end / elapsed:.2f} threads={threads}", flush=True)
             for frames in buffers:
                 del frames[:max(0, end - overlap - lo)]
         if any(c.read()[0] for c in caps):
@@ -103,8 +161,8 @@ def main(argv=None):
     parser.add_argument("--batch-size", type=int, default=16, help="Detector frames per batch")
     parser.add_argument("--window", type=int, default=64)
     parser.add_argument("--overlap", type=int, default=8)
-    parser.add_argument("--overwrite", action=argparse.BooleanOptionalAction, default=True,
-                        help="Replace existing hand point files (default: enabled)")
+    parser.add_argument("--overwrite", action=argparse.BooleanOptionalAction,
+                        help="Force recomputation. With --gpus, verified stereo results are reused by default.")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if not 0 <= args.overlap < args.window:
@@ -115,6 +173,7 @@ def main(argv=None):
     if not sessions:
         parser.error("No LeRobot sessions found")
     if not args.gpus:
+        args.workers = 1
         if args.workers_per_gpu != 1:
             parser.error("--workers-per-gpu requires --gpus")
         return run_sessions(args, sessions)
@@ -122,6 +181,7 @@ def main(argv=None):
     if not all(s.isdigit() for s in devices) or len(set(devices)) != len(devices):
         parser.error("--gpus requires unique numeric GPU IDs")
     slots = (devices * args.workers_per_gpu)[:len(sessions)]
+    args.workers = len(slots)
     # Each child owns whole sessions, including their meta/info.json.
     with ProcessPoolExecutor(len(slots), mp_context=multiprocessing.get_context("spawn"),
                              max_tasks_per_child=1) as pool:
@@ -134,7 +194,13 @@ def run_sessions(args, sessions, gpu=None):
     if gpu is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpu
         args.device = "cuda:0"
-        cv2.setNumThreads(1)
+    cpus = cpu_limit()
+    compute, decoder = thread_plan(cpus, args.workers)
+    cv2.setNumThreads(1)
+    pa.set_cpu_count(1)
+    pa.set_io_thread_count(1)
+    device = gpu if gpu is not None else args.device
+    print(f"device={device} cpus={cpus} workers={args.workers} torch={compute} decoder={decoder}/eye", flush=True)
     tracker = None
     failed = False
     seen = False
@@ -161,9 +227,15 @@ def run_sessions(args, sessions, gpu=None):
                 if not np.isfinite(fps) or fps <= 0:
                     raise ValueError("Invalid camera FPS")
                 print(f"{episode}: {len(ts)} stereo frames", flush=True)
+                if args.gpus and args.overwrite is None and complete(episode, info["features"], path.stem, left):
+                    print(f"REUSE {episode}", flush=True)
+                    continue
                 if args.dry_run:
                     continue
                 if tracker is None:
+                    import torch
+                    torch.set_num_threads(compute)
+                    torch.set_num_interop_threads(1)
                     from orion import OrionConfig, OrionTracker, VARIANT_CONFIGS
                     for field in ("det_file", "pose_file"):
                         weight = args.weights / VARIANT_CONFIGS["orion-s"][field]
@@ -171,8 +243,9 @@ def run_sessions(args, sessions, gpu=None):
                             raise FileNotFoundError(weight)
                     tracker = OrionTracker.from_pretrained(args.weights, device=args.device,
                                                           config=OrionConfig(batch_size=args.batch_size))
-                points = track(tracker, inputs["manifest"], len(ts), fps, args.window, args.overlap)
-                publish(session, episode, path.stem, left, points, overwrite=args.overwrite)
+                points = track(tracker, inputs["manifest"], len(ts), fps, args.window, args.overlap,
+                               decoder, f"device={device} {session.name}/{episode.name}")
+                publish(session, episode, path.stem, left, points, overwrite=args.overwrite is not False)
                 print(json.dumps(dict(episode=str(episode), valid_hand_frames=np.isfinite(
                     points[:, :, 0, 2]).sum(axis=0).tolist())), flush=True)
             except Exception as error:

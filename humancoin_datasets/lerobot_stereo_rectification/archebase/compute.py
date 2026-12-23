@@ -135,7 +135,7 @@ def process_session(session, *, balance=0., ffmpeg='ffmpeg', dry_run=False):
                     actual = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
                     if actual != g['size']:
                         raise ValueError('Actual video/calibration dimensions differ')
-                    encoder = Encoder(staging/relative,g['size'],ctx.fps(camera),ffmpeg,preset='veryfast',threads=4)
+                    encoder = Encoder(staging/relative,g['size'],ctx.fps(camera),ffmpeg,threads=4)
                     while True:
                         ok, frame = cap.read()
                         if not ok:
@@ -213,7 +213,7 @@ def process_session(session, *, balance=0., ffmpeg='ffmpeg', dry_run=False):
         (staging/'meta/info.json').write_text(json.dumps(info,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
         (staging/'meta/stats.json').write_text(json.dumps(stats,ensure_ascii=False,indent=2,allow_nan=False)+'\n',encoding='utf-8')
         plan.update(balance=balance,frame_counts=counts,calibration_sha256=hashlib.sha256(raw).hexdigest(),
-                    encoding='libx264 veryfast CRF18, no B frames; required image remap; no extra decode QC')
+                    encoding='libx264 fast CRF18 GOP30, no B frames; required image remap; no extra decode QC')
         (staging/'calibrations').mkdir(exist_ok=True)
         (staging/'calibrations/archebase_undistortion.json').write_text(json.dumps(plan,indent=2)+'\n',encoding='utf-8')
         publish_files(staging,ctx.root)

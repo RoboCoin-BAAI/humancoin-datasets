@@ -8,6 +8,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from humancoin_datasets.common.rgb_video import RGBWriter
 from .common import as_abs, manifest_summary, probe_video
 
 
@@ -54,7 +55,7 @@ def crop_frame(frame: np.ndarray, roi: Roi) -> np.ndarray:
     return frame[y0:y1, x0:x1].copy()
 
 
-def crop_video(input_video: Path, output_video: Path, roi: Roi, *, codec: str = "mp4v", overwrite: bool = False) -> dict[str, Any]:
+def crop_video(input_video: Path, output_video: Path, roi: Roi, *, codec: str = "h264", overwrite: bool = False) -> dict[str, Any]:
     input_video = as_abs(input_video)
     output_video = as_abs(output_video)
     if output_video.exists() and not overwrite:
@@ -71,12 +72,11 @@ def crop_video(input_video: Path, output_video: Path, roi: Roi, *, codec: str = 
     x0, y0, x1, y1 = roi
 
     output_video.parent.mkdir(parents=True, exist_ok=True)
-    writer = cv2.VideoWriter(
-        str(output_video),
-        cv2.VideoWriter_fourcc(*codec),
-        fps,
-        (x1 - x0, y1 - y0),
-    )
+    size = (x1 - x0, y1 - y0)
+    if codec.lower() in {"h264", "avc1", "libx264"}:
+        writer = RGBWriter(output_video, fps, size)
+    else:
+        writer = cv2.VideoWriter(str(output_video), cv2.VideoWriter_fourcc(*codec), fps, size)
     if not writer.isOpened():
         cap.release()
         raise RuntimeError(f"Cannot open video writer: {output_video}")

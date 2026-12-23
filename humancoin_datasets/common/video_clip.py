@@ -6,6 +6,11 @@ from pathlib import Path
 
 import cv2
 
+if __package__:
+    from .rgb_video import RGBWriter
+else:
+    from rgb_video import RGBWriter
+
 
 @dataclass(frozen=True)
 class VideoClipResult:
@@ -27,7 +32,7 @@ def clip_video_by_frame_range(
     start_frame: int,
     end_frame: int,
     overwrite: bool = False,
-    fourcc: str = "mp4v",
+    fourcc: str = "h264",
 ) -> VideoClipResult:
     """Write frames in the half-open interval [start_frame, end_frame)."""
     if start_frame < 0:
@@ -71,12 +76,10 @@ def clip_video_by_frame_range(
 
         target.parent.mkdir(parents=True, exist_ok=True)
         capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-        writer = cv2.VideoWriter(
-            str(target),
-            cv2.VideoWriter_fourcc(*fourcc),
-            fps,
-            (width, height),
-        )
+        if fourcc.lower() in {"h264", "avc1"}:
+            writer = RGBWriter(target, fps, (width, height))
+        else:
+            writer = cv2.VideoWriter(str(target), cv2.VideoWriter_fourcc(*fourcc), fps, (width, height))
         if not writer.isOpened():
             raise RuntimeError(f"Could not open output video writer: {target}")
 
@@ -116,7 +119,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--start_frame", type=int, required=True, help="起始帧，包含。")
     parser.add_argument("--end_frame", type=int, required=True, help="结束帧，不包含。")
     parser.add_argument("--overwrite", action="store_true", help="允许覆盖已有输出。")
-    parser.add_argument("--fourcc", default="mp4v", help="输出视频编码 fourcc，默认 mp4v。")
+    parser.add_argument("--fourcc", default="h264", help="输出视频编码 fourcc，默认 h264。")
     return parser.parse_args()
 
 

@@ -32,7 +32,6 @@ import argparse
 import os
 import shutil
 import json
-import subprocess
 import numpy as np
 import cv2
 import yaml
@@ -47,6 +46,8 @@ except ImportError:
     if str(project_root) not in sys.path:
         sys.path.insert(0, str(project_root))
     from humancoin_datasets.common.video_paths import find_named_video
+
+from humancoin_datasets.common.rgb_video import RGBWriter
 
 try:
     from .cammodel import (
@@ -506,8 +507,7 @@ def process_video(
     处理视频：应用 remap 并通过 ffmpeg 管道输出 H.264 编码视频。
     返回处理的帧数。
 
-    优先使用 ffmpeg (libx264) 编码，兼容性好，可在 VS Code / 浏览器中播放。
-    如果 ffmpeg 不可用，回退到 cv2.VideoWriter + mp4v。
+    使用 FFmpeg 输出统一的 RGB 视频编码。
     """
     cap = cv2.VideoCapture(input_path)
     if not cap.isOpened():
@@ -516,62 +516,30 @@ def process_video(
     out_height, out_width = map_x.shape
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
-    # 尝试使用 ffmpeg 管道
-    ffmpeg_proc = None
+    writer = None
     try:
-        ffmpeg_cmd = [
-            'ffmpeg', '-y',
-            '-f', 'rawvideo',
-            '-vcodec', 'rawvideo',
-            '-s', f'{out_width}x{out_height}',
-            '-pix_fmt', 'bgr24',
-            '-r', str(fps),
-            '-i', '-',
-            '-c:v', 'libx264',
-            '-pix_fmt', 'yuv420p',
-            '-preset', 'medium',
-            '-crf', '18',
-            '-movflags', '+faststart',
-            output_path
-        ]
-        ffmpeg_proc = subprocess.Popen(
-            ffmpeg_cmd, stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        use_ffmpeg = True
-    except FileNotFoundError:
-        use_ffmpeg = False
-        print("  ffmpeg 不可用，回退到 cv2.VideoWriter (mp4v)")
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        writer = cv2.VideoWriter(output_path, fourcc, fps, (out_width, out_height))
+        writer = RGBWriter(output_path, fps, (out_width, out_height))
+        frame_count = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
 
-    frame_count = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+            if input_roi is not None:
+                x0, y0, x1, y1 = input_roi
+                frame = frame[y0:y1, x0:x1]
 
-        if input_roi is not None:
-            x0, y0, x1, y1 = input_roi
-            frame = frame[y0:y1, x0:x1]
+            rectified_frame = cv2.remap(
+                frame, map_x, map_y, cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
+            )
 
-        rectified_frame = cv2.remap(
-            frame, map_x, map_y, cv2.INTER_LINEAR,
-            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
-        )
-
-        if use_ffmpeg:
-            ffmpeg_proc.stdin.write(rectified_frame.tobytes())
-        else:
             writer.write(rectified_frame)
-        frame_count += 1
-
-    cap.release()
-    if use_ffmpeg:
-        ffmpeg_proc.stdin.close()
-        ffmpeg_proc.wait()
-    else:
-        writer.release()
+            frame_count += 1
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
 
     return frame_count
 

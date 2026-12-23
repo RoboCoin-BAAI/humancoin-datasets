@@ -5,6 +5,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from datetime import date
 import fcntl
+import json
 import math
 from pathlib import Path
 import re
@@ -68,6 +69,28 @@ def download_batch(args, csv_path):
         raise ValueError(f'Symlink in batch output paths: {batch}')
     state_path = args.state_dir / csv_path.name.replace('.csv', '.json')
     state = dict(batch=batch.name, raw_dir=str(args.raw_dir), complete=False, sessions={})
+    if args.retry_missing_audio:
+        state = json.loads(state_path.read_text())
+        if (state['batch'] != batch.name or state['raw_dir'] != str(args.raw_dir)
+                or not state['complete'] or set(names) != set(state['sessions'])):
+            raise ValueError(f'Incomplete or mismatched state: {batch.name}')
+        selected = []
+        for name in names:
+            item = state['sessions'][name]
+            session = batch / name
+            if item.get('stage') != 'qc' or item['status'] != 'failed' or not session.is_dir():
+                continue
+            if session.resolve() != session:
+                raise ValueError(f'Unsafe session path: {session}')
+            report = session / 'annotation/quality_report.json'
+            if not report.is_file():
+                continue
+            if json.loads(report.read_text())['gate']['failed_checks'] == ['dataset/audio_feature']:
+                features = json.loads((session / 'meta/info.json').read_text())['features']
+                if 'observation.headband_microphone' not in features:
+                    selected.append(name)
+        print(f'[{batch.name}] Retry {len(selected)} missing-audio sessions', flush=True)
+        return batch, selected, state_path, state
     atomic_json(state_path, state)
     if run(f'{batch.name}/download', ('-m', 'humancoin_datasets.download_data.L3.run'),
            '--batch-csv', csv_path, '--output-dir', batch, '--ks3-tool', args.ks3_tool,
@@ -87,6 +110,7 @@ def process_batches(args, batches):
             stage: stack.enter_context(ThreadPoolExecutor(max_workers=workers))
             for stage, workers in args.stage_workers.items()
         }
+        remaining = {}
         pending = {
             downloads.submit(download_batch, args, csv_path): None
             for csv_path in batches
@@ -107,6 +131,7 @@ def process_batches(args, batches):
                     if outcome is None:
                         failed = True
                     else:
+                        remaining[outcome[0]] = len(outcome[1])
                         for name in outcome[1]:
                             submit('qc', outcome, name)
                     continue
@@ -120,16 +145,19 @@ def process_batches(args, batches):
                     failed = True
                 else:
                     state['sessions'][name] = dict(status='passed')
-                state['complete'] = len(state['sessions']) == len(names)
+                state['complete'] = args.retry_missing_audio or len(state['sessions']) == len(names)
                 atomic_json(state_path, state)
-                if state['complete']:
+                remaining[batch] -= 1
+                if remaining[batch] == 0:
                     failures = sum(r['status'] == 'failed' for r in state['sessions'].values())
-                    print(f'[{batch.name}] {len(names)-failures} passed, {failures} failed', flush=True)
+                    print(f"[{batch.name}] {len(state['sessions'])-failures} passed, {failures} failed", flush=True)
     return int(failed)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--retry-missing-audio', action='store_true',
+                        help='Retry existing QC failures caused solely by absent microphone metadata')
     parser.add_argument('--csv-dir', type=Path, default=DATA / 'batch_csv')
     parser.add_argument('--raw-dir', type=Path, default=DATA / 'raw')
     parser.add_argument('--state-dir', type=Path)
@@ -194,6 +222,8 @@ def main(argv=None):
     try:
         with (args.state_dir / '.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if dates and args.retry_missing_audio:
+                parser.error('--retry-missing-audio requires existing batches')
             if dates:
                 before = set(args.csv_dir.glob('batch_*.csv'))
                 if run('generate', ('-m', 'humancoin_datasets.download_data.L3.generate_batches'),

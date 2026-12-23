@@ -178,7 +178,8 @@ def build_report(session, **options):
             item['name'] = 'calibration/' + item['name']
             checks.append(item)
         checks.append(result('dataset/audio_feature',
-                             features.get('observation.headband_microphone', {}).get('dtype') == 'audio'))
+                             features.get('observation.headband_microphone', {}).get('dtype') == 'audio',
+                             level='fail' if 'observation.headband_microphone' in features else 'warning'))
         checks.append(result('dataset/features', all(f'observation.images.{c}' in streams for c in CAMERAS)))
         checks.append(result('dataset/episode_count', ctx.info['total_episodes'] == len(ctx.episodes)))
         total = 0

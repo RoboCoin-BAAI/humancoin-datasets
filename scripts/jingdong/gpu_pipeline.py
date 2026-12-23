@@ -59,6 +59,9 @@ def commands(args, batch):
         'download': [args.python, '-u', '-m', 'humancoin_datasets.download_data_gpu.base.batch',
                      '--source', args.source, '--batch-id', batch, '--output-dir', args.data_root,
                      '--jobs', args.jobs, '--ks3-tool', args.ks3_tool, '--ks3-config', args.ks3_config],
+        **({'rgb': [args.python, '-u', '-m', 'scripts.jingdong.reencode_rgb',
+                    '--source', source, '--ffmpeg', args.ffmpeg]}
+           if args.reencode_rgb else {}),
         **({} if args.skip_depth else {'depth': depth}),
         'hand': hands, 'gaze': gaze,
         'gaze_check': [args.gaze_python, args.gaze_root / 'scripts/check_gaze.py',
@@ -99,7 +102,7 @@ def run_batch(args, batch, selected=None):
             previous = state.get('stages', {})
             download_only = (not (set(previous) - {'download'}) and
                              previous.get('download', {}).get('command') == jobs['download'])
-            runtime_only = bool(previous) and all(
+            runtime_only = bool(previous) and ('rgb' not in jobs or 'rgb' in previous) and all(
                 k in jobs and comparable(v.get('command', [])) == comparable(jobs[k])
                 for k, v in previous.items())
             if not args.restart and not download_only and not runtime_only:
@@ -228,12 +231,15 @@ def main():
     p.add_argument('--ffmpeg', default='/opt/ego/bin/ffmpeg')
     p.add_argument('--ks3-tool', default='/opt/ks3/ks3util-2.18')
     p.add_argument('--ks3-config', default='/opt/ks3/ks3util-config-team')
+    p.add_argument('--reencode-rgb', action='store_true', help='Normalize rectified stereo RGB before inference')
     p.add_argument('--delete-local', action='store_true')
     p.add_argument('--restart', action='store_true', help='Ignore stage completion records and recompute')
     p.add_argument('--dry-run', action='store_true', help='Print commands without running or uploading')
     p.add_argument('--overlap-transfers', action=argparse.BooleanOptionalAction, default=True,
                    help='Prefetch next batch and publish previous batch during GPU processing')
     args = p.parse_args()
+    if args.reencode_rgb and not args.skip_depth:
+        p.error('--reencode-rgb requires --skip-depth')
     if args.skip_depth and args.hand_model != 'orion':
         p.error('--skip-depth requires --hand-model orion')
     if args.batch_id:
