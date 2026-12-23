@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# Local runtime / download artifacts (do not commit)
+ks3util_output/
+.ks3util_checkpoint/
+logs/
+stats_*.ubjson
+
+# Keep OpenVINS / Basalt build trees on disk, never commit them
+third_party/open_vins/**/build*/
+third_party/open_vins/**/build-*/
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
