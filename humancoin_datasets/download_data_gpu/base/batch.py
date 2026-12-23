@@ -6,6 +6,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from humancoin_datasets.download_data.base.batch import batch_name
+from humancoin_datasets.download_data.wujiedongli.inventory import is_task_source
 from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
 
 HEADERS = ('原始数据路径', '最终数据路径')
@@ -32,7 +33,7 @@ def read_mapping(path, root, *, skip_file=None):
             name = final.rstrip('/').rsplit('/', 1)[-1]
             if not final.startswith(prefix(root)):
                 raise ValueError(f'Final path outside --source on row {line}')
-            if source in seen_sources or name in seen_names:
+            if (source in seen_sources and not is_task_source(source)) or name in seen_names:
                 raise ValueError(f'Duplicate source or local directory on row {line}')
             seen_sources.add(source)
             seen_names.add(name)

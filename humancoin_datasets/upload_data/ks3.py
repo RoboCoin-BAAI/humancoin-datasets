@@ -70,9 +70,12 @@ class KS3:
             if not path.is_file() or path.stat().st_size != item["size"]:
                 return False
             if re.fullmatch(r"[0-9a-fA-F]{32}", item["etag"]):
+                digest = hashlib.md5()
                 with path.open("rb") as stream:
-                    if hashlib.file_digest(stream, "md5").hexdigest() == item["etag"].lower():
-                        return True
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                if digest.hexdigest() == item["etag"].lower():
+                    return True
             # ETag is an opaque object identifier, including some 32-hex ETags.
             # A fresh successful ks3util transfer verifies CRC64 by default.
             # Existing files without a matching MD5 must be transferred again.
