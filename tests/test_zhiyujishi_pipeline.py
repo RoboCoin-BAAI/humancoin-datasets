@@ -237,3 +237,41 @@ def test_batch_pipeline_resumes_and_checks_remote_before_cleanup(tmp_path, monke
     objects[bad_key] = content
     assert pipeline.main([*args, "--delete-local"]) == 0
     assert not any((root / batch / name).exists() for root in (raw_root, output_root) for name in ids)
+
+
+def test_zhiyujishi_repair_sample_updates_digest_and_rejects_tampered(tmp_path, monkeypatch):
+    import hashlib
+    import pytest
+    from humancoin_datasets.upload_data.base import publication as pub
+
+    sample = tmp_path / "batch_0000001" / "episode"
+    ann = sample / pipeline.ANNOTATION
+    ann.parent.mkdir(parents=True)
+    ann.write_text(json.dumps(dict(task_name=None, task_description="The person folds a shirt.",
+                                   common_task_name="fold_task", scene_classification={"area": "bedroom"})))
+    meta = sample / "meta"
+    meta.mkdir()
+    (meta / "info.json").write_text("{}")
+    (meta / "episodes.jsonl").write_text('{"episode_index":0,"tasks":[""]}\n')
+    (meta / "tasks.jsonl").write_text('{"task_index":0,"task":""}\n')
+
+    original = ann.read_bytes()
+    report = tmp_path / "reports"
+    record = report / "batch_0000001" / "episode.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"annotation_sha256": hashlib.sha256(original).hexdigest(),
+                                  "identity": {"converted": str(sample)}}))
+    monkeypatch.setattr(pub, "generate_task_name", lambda data, model: "fold shirt")
+    assert pipeline.repair_sample(sample, report / "ep", "qwen", record_path=record) == "repaired"
+    assert json.loads(ann.read_text())["task_name"] == "fold shirt"
+    assert json.loads(record.read_text())["annotation_sha256"] == hashlib.sha256(ann.read_bytes()).hexdigest()
+
+    # Tampered digest blocks repair
+    bad_sample = tmp_path / "batch_0000001" / "tampered"
+    bad_ann = bad_sample / pipeline.ANNOTATION
+    bad_ann.parent.mkdir(parents=True)
+    bad_ann.write_text(json.dumps(dict(task_name=None, task_description="The person folds a shirt.")))
+    bad_record = report / "batch_0000001" / "tampered.json"
+    bad_record.write_text(json.dumps({"annotation_sha256": "changed", "identity": {"converted": str(bad_sample)}}))
+    with pytest.raises(ValueError, match="Verified Argus result changed"):
+        pipeline.repair_sample(bad_sample, report / "bad_ep", "qwen", record_path=bad_record)

@@ -67,7 +67,6 @@ MOTION_FEATURES = {
     "imu": "observation.imu",
     "state": "observation.state",
     "head_pose": "observation.head_pose",
-    "head_left_camera_pose": "observation.head_left_camera_pose",
     "relative_head_pose": "observation.relative_head_pose",
     "action": "action",
 }

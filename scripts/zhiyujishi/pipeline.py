@@ -16,21 +16,23 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(REPO))
 
 from humancoin_datasets.common.processes import run_logged_command
-from humancoin_datasets.common.zhiyujishi_crop import RESOLUTION
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.base.run import read_batch
 from humancoin_datasets.download_data.downloader import KS3Downloader, session_source
 from humancoin_datasets.download_data.zhiyujishi.inventory import REQUIRED_FILES, SOURCE
 from humancoin_datasets.upload_data.base.cleanup import cleanup
-from humancoin_datasets.upload_data.base.publication import ANNOTATION, STEREO_KEYS, read_metadata
+from humancoin_datasets.upload_data.base.publication import (
+    ANNOTATION, STEREO_KEYS, PipelineKS3 as KS3, read_metadata, repair_sample,
+)
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
-from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
+from humancoin_datasets.upload_data.ks3 import atomic_json, prefix
 from humancoin_datasets.upload_data.zhiyujishi.run import DESTINATION, RAW_ANNOTATION, plan_recording
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
 
 CONVERTER = REPO / "third_party/Multi-Frequency-LeRobot/format_convert/zhiyujishi/convert_zhiyujishi.py"
 ARGUS = REPO / "third_party/argus/review/base/run.py"
+RESOLUTION = (1600, 900)
 
 
 class UploadReceiptError(ValueError):
@@ -144,16 +146,21 @@ def process_recording(source, name, batch, args, client, report):
                 atomic_json(record_path, record)
                 log_suffix = str(attempts)
             else:
-                # The adapter validates and syncs an existing result without another model call.
+                # Repair before the adapter validates an existing result against the Argus schema.
+                repair_sample(converted, report / name, args.model)
                 log_suffix = "verify"
             video = converted / f"videos/chunk-000/{STEREO_KEYS[0]}/episode_000000.mp4"
             run_logged_command([sys.executable, str(ARGUS), "--data", str(video), "--output", str(annotation),
                                 "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", "0", "--retry-once"],
                                report / f"{name}_annotate_{log_suffix}.log", cwd=REPO)
-            record["annotation_sha256"] = sha256(annotation.read_bytes()).hexdigest()
-            atomic_json(record_path, record)
         elif sha256(annotation.read_bytes()).hexdigest() != annotation_digest:
             raise ValueError(f"Verified Argus result changed: {annotation}")
+
+        repair_sample(converted, report / name, args.model, record_path=record_path)
+        digest = sha256(annotation.read_bytes()).hexdigest()
+        if annotation_digest != digest:
+            record["annotation_sha256"] = digest
+            atomic_json(record_path, record)
 
         stage = "upload"
         target = plan_recording(converted, info, name, args.destination)
