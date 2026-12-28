@@ -7,7 +7,7 @@ from humancoin_datasets.upload_data.prt import run
 
 
 RELATIVE = "20261030/1150065703226042300106/20260702_230621_JWRZSL/chunk_000"
-GROUP = "l1_study_room_assemble_task_1846x1386_30fps_2views"
+GROUP = "l1_study_room_assemble_task_1728x1296_30fps_2views"
 NAME = f"l1_study_room_assemble_paper_craft_{RELATIVE.replace('/', '_')}"
 
 
@@ -16,7 +16,8 @@ def batch(tmp_path):
     batch = tmp_path / "batch_0000078"
     sample = batch / RELATIVE
     (sample / "meta").mkdir(parents=True)
-    features = {key: dict(dtype="video", shape=[1386, 1846, 3], fps=30) for key in STEREO_KEYS}
+    features = {key: dict(dtype="video", shape=[1296, 1728, 3], fps=30,
+                          info={"video.width": 1728, "video.height": 1296}) for key in STEREO_KEYS}
     (sample / "meta/info.json").write_text(json.dumps(dict(codebase_version="v2.1", total_episodes=1,
                                                           features=features)))
     (sample / "meta/episodes.jsonl").write_text(json.dumps(dict(episode_index=0)))
@@ -40,3 +41,14 @@ def test_chunk_requires_annotation_and_audio(batch):
     (sample / run.AUDIO_PATH).unlink()
     with pytest.raises(ValueError, match=run.AUDIO_PATH):
         run.plan_sample(sample, identity, run.DESTINATION)
+
+
+def test_reject_nonstandard_new_publication(batch):
+    sample = batch / RELATIVE
+    path = sample / "meta/info.json"
+    data = json.loads(path.read_text())
+    for key in STEREO_KEYS:
+        data["features"][key]["shape"] = [1352, 1800, 3]
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="1728"):
+        run.plan_sample(sample, RELATIVE.replace("/", "_"), run.DESTINATION)

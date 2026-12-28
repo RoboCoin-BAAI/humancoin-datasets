@@ -10,6 +10,15 @@ AUDIO_PATH = "audios/chunk-000/observation.headband_microphone/episode_000000.aa
 UPLOAD_EXCLUDE = ("annotation/argus",)
 
 
+def check_resolution(info):
+    for key in STEREO_KEYS:
+        camera = info["features"][key]
+        video = camera.get("info", {})
+        if (camera.get("shape") != [1296, 1728, 3] or video.get("video.width") != 1728
+                or video.get("video.height") != 1296):
+            raise ValueError(f"PRT requires 1728x1296 for {key}")
+
+
 def plan_sample(sample, identity, destination):
     destination = prefix(destination)
     audio = sample / AUDIO_PATH
@@ -21,6 +30,7 @@ def plan_sample(sample, identity, destination):
             or episode.get("episode_index") != 0):
         raise ValueError(f"Expected a single PRT episode in v2.1 format: {sample}")
     group, name = publication_labels(sample, info)
+    check_resolution(info)
     left, right = (info["features"][key] for key in STEREO_KEYS)
     if (left.get("shape") != right.get("shape")
             or left.get("fps", info.get("fps")) != right.get("fps", info.get("fps"))):

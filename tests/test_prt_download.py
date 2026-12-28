@@ -8,6 +8,24 @@ import pytest
 from humancoin_datasets.download_data.prt import run
 
 
+@pytest.mark.parametrize("keep_failed_download", [True, False])
+def test_failed_chunk_download_retention(tmp_path, monkeypatch, keep_failed_download):
+    config = tmp_path / "config"
+    config.touch()
+
+    def fail_download(command, *, cwd, **kwargs):
+        (cwd / "payload" / "partial.mp4").touch()
+        return type("FailedDownload", (), {"wait": lambda self: 1})()
+
+    monkeypatch.setattr(run.subprocess, "Popen", fail_download)
+    downloader = run.PRTDownloader(tmp_path, sys.executable, config)
+    downloader.keep_failed_download = keep_failed_download
+    with pytest.raises(run.DownloadError, match="KS3 exited with code 1"):
+        downloader._download_locked(run.SOURCE + "example/chunk_000/", "chunk_000")
+    assert not (tmp_path / "chunk_000").exists()
+    assert bool(list((tmp_path / ".downloads").iterdir())) == keep_failed_download
+
+
 def test_shared_calibration_across_batches_keeps_existing_chunk_version(tmp_path, monkeypatch):
     device = "1150065703226042300106"
     session = "20260702_230621_JWRZSL"

@@ -2,7 +2,7 @@
 
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import csv
 import fcntl
 import math
@@ -18,14 +18,16 @@ if __package__ in (None, ""):
 from humancoin_datasets.common.processes import run_logged_command
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.prt.run import (
-    LEGACY_RECEIPT, RECEIPT, SOURCE, download_chunk, fetch_batch, prepare_calibrations, read_chunks,
+    CHUNK_PATH, LEGACY_RECEIPT, RECEIPT, SOURCE, download_chunk, fetch_batch, prepare_calibrations, read_chunks,
 )
 from humancoin_datasets.upload_data.base.cleanup import file_sizes
-from humancoin_datasets.upload_data.base.publication import ANNOTATION, STEREO_KEYS, read_metadata
+from humancoin_datasets.upload_data.base.publication import (
+    ANNOTATION, STEREO_KEYS, PipelineKS3 as KS3, read_metadata, repair_sample,
+)
 from humancoin_datasets.upload_data.jingdong.final_batches import publish
-from humancoin_datasets.upload_data.ks3 import KS3, atomic_json, prefix
+from humancoin_datasets.upload_data.ks3 import atomic_json, prefix
 from humancoin_datasets.upload_data.prt.run import (
-    AUDIO_PATH, DESTINATION, UPLOAD_EXCLUDE, plan_sample,
+    AUDIO_PATH, DESTINATION, UPLOAD_EXCLUDE, check_resolution, plan_sample,
 )
 from third_party.argus.review.qwen_endpoint import settings as qwen_settings
 
@@ -36,7 +38,19 @@ LEFT_VIDEO = f"videos/chunk-000/{STEREO_KEYS[0]}/episode_000000.mp4"
 
 
 class ChunkProcessingError(RuntimeError):
-    """A chunk failed conversion or label validation."""
+    def __init__(self, stage, error):
+        super().__init__(str(error))
+        self.stage = stage
+
+
+@contextmanager
+def chunk_stage(stage, *, recover=True):
+    try:
+        yield
+    except (RuntimeError, ValueError) as error:
+        if not recover:
+            raise
+        raise ChunkProcessingError(stage, error) from error
 
 
 def relative_chunk(source):
@@ -86,6 +100,8 @@ def cleanup_chunk(source, raw, sample, receipt):
 
 
 def process_chunk(source, raw_batch, output_batch, report, args, client, calibration):
+    if not CHUNK_PATH.fullmatch(source):
+        raise ValueError(f"Invalid PRT source: {source}")
     relative = relative_chunk(source)
     raw, sample = raw_batch / relative, output_batch / relative
     for path in (raw, sample, report / relative):
@@ -98,7 +114,15 @@ def process_chunk(source, raw_batch, output_batch, report, args, client, calibra
         if row[0] != source or not row[1].startswith(args.destination):
             raise ValueError(f"Upload receipt does not match the current source or destination: {receipt_path}")
         return row
-    download_chunk(source, raw_batch, args.ks3_tool, args.ks3_config, args.jobs, calibration)
+    marker = logs / "failed.json"
+    if args.delete_local and (marker.exists() or marker.is_symlink()):
+        failure = read_metadata(marker)
+        if failure.get("source") != source:
+            raise ValueError(f"Failure marker does not match the current source: {marker}")
+        raise ChunkProcessingError(failure["stage"], failure["error"])
+    with chunk_stage("download", recover=args.delete_local):
+        download_chunk(source, raw_batch, args.ks3_tool, args.ks3_config, args.jobs, calibration,
+                       keep_failed_download=not args.delete_local)
     if sample.exists():
         audio = sample / AUDIO_PATH
         if audio.is_symlink() or not audio.is_file() or audio.stat().st_size <= 0:
@@ -112,31 +136,58 @@ def process_chunk(source, raw_batch, output_batch, report, args, client, calibra
         if frames <= 0 or frames != info.get("total_frames"):
             raise ValueError(f"Existing conversion does not contain all {frames} source frames: {sample}")
     else:
-        try:
+        with chunk_stage("convert"):
             run_logged_command([sys.executable, str(CONVERTER), "--source", str(raw),
                                 "--output-dir", str(sample), "--ffmpeg", args.ffmpeg],
                                logs / "convert.log", cwd=REPO)
-        except RuntimeError as error:
-            raise ChunkProcessingError(str(error)) from error
-    run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
-                        "--dataset", str(sample), "--mode", "sampled"], logs / "load.log", cwd=REPO)
+    # Retain incompatible cached conversions for migration, even in delete mode.
+    check_resolution(read_metadata(sample / "meta/info.json"))
+    with chunk_stage("load", recover=args.delete_local):
+        run_logged_command([sys.executable, "-m", "humancoin_datasets.upload_data.readme_upload.check_load",
+                            "--dataset", str(sample), "--mode", "sampled"], logs / "load.log", cwd=REPO)
     annotation = sample / ANNOTATION
     if annotation.parent.is_symlink() or annotation.is_symlink():
         raise ValueError(f"Unsafe annotation path: {annotation}")
-    if not annotation.is_file():
+    reused_annotation = annotation.is_file()
+    if not reused_annotation:
         qwen_settings(args.model)
-    run_logged_command([sys.executable, str(ARGUS), "--data", str(sample / LEFT_VIDEO),
-                        "--output", str(annotation), "--model", args.model,
-                        "--sample-fps", str(args.sample_fps), "--cap", str(args.cap), "--retry-once"],
-                       logs / "annotate.log", cwd=REPO)
+    else:
+        with chunk_stage("validate"):
+            repair_sample(sample, logs, args.model)
+    with chunk_stage("annotate", recover=args.delete_local):
+        run_logged_command([sys.executable, str(ARGUS), "--data", str(sample / LEFT_VIDEO),
+                            "--output", str(annotation), "--model", args.model,
+                            "--sample-fps", str(args.sample_fps), "--cap", str(args.cap), "--retry-once"],
+                           logs / "annotate.log", cwd=REPO)
     identity = relative.as_posix().replace("/", "_")
-    try:
+    with chunk_stage("validate"):
+        if not reused_annotation:
+            repair_sample(sample, logs, args.model)
         target = plan_sample(sample, identity, args.destination)
-    except ValueError as error:
-        raise ChunkProcessingError(str(error)) from error
-    receipt = client.upload_directory(sample, target, recursive_copy=True, exclude=UPLOAD_EXCLUDE)
+    with chunk_stage("upload", recover=args.delete_local):
+        receipt = client.upload_directory(sample, target, recursive_copy=True, exclude=UPLOAD_EXCLUDE)
     atomic_json(receipt_path, {"source": source, "receipt": receipt})
     return source, target
+
+
+def cleanup_failed_chunk(source, raw, sample, logs, error):
+    for path in (raw, sample, logs):
+        if path.resolve() != path or (path.exists() and not path.is_dir()):
+            raise ValueError(f"Unsafe failed chunk path: {path}")
+    marker = logs / "failed.json"
+    if not marker.exists():
+        details = {"source": source, "stage": error.stage, "error": str(error)[-4096:]}
+        stage_log = logs / f"{error.stage}.log"
+        if stage_log.is_file() and not stage_log.is_symlink():
+            with stage_log.open("rb") as stream:
+                stream.seek(max(0, stage_log.stat().st_size - 2048))
+                details["log_tail"] = stream.read(2048).decode("utf-8", errors="replace")
+        atomic_json(marker, details)
+    for directory in (raw, sample):
+        if directory.is_dir():
+            shutil.rmtree(directory)
+    for name in ("convert.log", "load.log", "annotate.log"):
+        (logs / name).unlink(missing_ok=True)
 
 
 def run_batch(batch, sources, args, client):
@@ -180,7 +231,16 @@ def run_batch(batch, sources, args, client):
                             cleanup_chunk(source, raw / relative, output / relative, receipt)
                     except Exception as error:
                         failed += 1
-                        if not isinstance(error, ChunkProcessingError):
+                        if isinstance(error, ChunkProcessingError):
+                            if args.delete_local:
+                                relative = relative_chunk(source)
+                                try:
+                                    cleanup_failed_chunk(source, raw / relative, output / relative,
+                                                         report / relative, error)
+                                except (OSError, ValueError) as cleanup_error:
+                                    stop_scheduling = True
+                                    print(f"Failed to clean up {source}: {cleanup_error}", file=sys.stderr, flush=True)
+                        else:
                             stop_scheduling = True
                         print(f"Failed {source}: {error}", file=sys.stderr, flush=True)
                 if not stop_scheduling:

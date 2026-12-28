@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from humancoin_datasets.download_data.jianzhi.inventory import write_batches
+from humancoin_datasets.upload_data.base.publication import write_batches
 from humancoin_datasets.upload_data.ks3 import parse_listing
 
 

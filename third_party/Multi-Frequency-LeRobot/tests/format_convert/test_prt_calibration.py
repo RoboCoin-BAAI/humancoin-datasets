@@ -176,3 +176,78 @@ def test_camera_imu_chain_rectifies_transforms_and_retains_time_shifts(tmp_path,
     with pytest.raises(ValueError, match="cam1.timeshift_cam_imu"):
         converter.write_camera_calibration(invalid, params, source)
     assert not invalid.exists()
+
+
+@pytest.mark.parametrize("width,height", [(1800, 1352), (950, 714), (1830, 1374)])
+def test_prt_uniform_resolution_preserves_stereo_depth(width, height):
+    focal, baseline = 600., .065
+    u, v = width / 2 - 10, height / 2 + 20
+    params = dict(resolution=[width, height], crop_roi=[7, 5, width+7, height+5],
+                  P1=[[focal, 0, u, 0], [0, focal, v, 0], [0, 0, 1, 0]],
+                  P2=[[focal, 0, u, -baseline*focal], [0, focal, v, 0], [0, 0, 1, 0]],
+                  Q=[[1, 0, 0, -u], [0, 1, 0, -v], [0, 0, 0, focal], [0, 0, 1/baseline, 0]])
+    result = converter.uniform_geometry(params)
+    assert result["resolution"] == [1728, 1296]
+    left, top, right, bottom = result["crop_roi"]
+    assert (right-left)*3 == (bottom-top)*4
+    if width == 1800:
+        assert (left, top, right, bottom) == (7, 6, 1807, 1356)
+    scale = 1728 / (right-left)
+    xyz = np.array([.12, .32, 1.5, 1.])
+    def project(p):
+        uv = np.asarray(p) @ xyz
+        return uv[:2] / uv[2]
+    for key in ("P1", "P2"):
+        expected = (project(params[key]) - [left-7, top-5] + .5) * scale - .5
+        np.testing.assert_allclose(project(result[key]), expected)
+    x, y = project(result["P1"])
+    disparity = x - project(result["P2"])[0]
+    point = np.array(result["Q"]) @ [x, y, disparity, 1]
+    np.testing.assert_allclose(point / point[3], xyz)
+    assert converter.uniform_geometry(result) == result
+
+
+def test_uniform_output_maps_match_new_camera_rays():
+    k = np.array([[780., 0, 900], [0, 780., 676], [0, 0, 1.]])
+    left = (k, np.zeros(4), np.eye(3), np.zeros(3), (1800, 1352), None)
+    right = (*left[:3], np.array([-.06, 0, 0]), *left[4:])
+    mask = np.ones((1352, 1800), dtype=np.uint8)
+    params, _ = converter.stereo_geometry((left, right), (mask, mask))
+    updated, maps = converter.output_geometry((left, right), params)
+    for i, (xy, fraction) in enumerate(maps, 1):
+        assert xy.shape == (1296, 1728, 2)
+        x, y = converter.cv2.convertMaps(xy, fraction, converter.cv2.CV_32FC1)
+        ray = np.linalg.solve(np.asarray(updated[f"P{i}"])[:, :3], [800., 610., 1])
+        expected = converter.cv2.fisheye.distortPoints(ray[:2].reshape(1, 1, 2), k, left[1])
+        np.testing.assert_allclose([x[610, 800], y[610, 800]], expected.ravel(), atol=.02)
+
+
+def test_prt_video_fixed_gop_across_scene_changes(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("FFmpeg is required for the encoder integration test")
+    source = tmp_path / "source.mkv"
+    target = tmp_path / "encoded" / "test.mp4"
+    subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=30",
+                    "-vf", "negate=enable='gte(n,42)'", "-frames:v", "95", "-c:v", "ffv1", str(source)],
+                   check=True)
+    actual = []
+    popen = subprocess.Popen
+
+    def capture(command, **kwargs):
+        actual.extend(command)
+        return popen(command, **kwargs)
+
+    monkeypatch.setattr(converter.subprocess, "Popen", capture)
+    y, x = np.indices((64, 96), dtype=np.float32)
+    converter.write_video(source, target, (x, y), (96, 64), (96, 64), 95, 30, ffmpeg)
+    with converter.av.open(str(target)) as container:
+        frames = list(container.decode(video=0))
+        assert len(frames) == 95
+        assert [i for i, frame in enumerate(frames) if frame.key_frame] == [0, 30, 60, 90]
+        assert all(frame.pict_type != converter.av.video.frame.PictureType.B for frame in frames)
+    for option, expected in [("-preset", "fast"), ("-crf", "18"), ("-bf", "0"), ("-g", "30")]:
+        assert actual[actual.index(option) + 1] == expected

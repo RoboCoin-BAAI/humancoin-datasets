@@ -37,6 +37,8 @@ CHUNK_PATH = re.compile(
 class PRTDownloader(KS3Downloader):
     """Reuse shared source validation and locking for PRT color-only downloads."""
 
+    keep_failed_download = True
+
     def _excluded(self, relative):
         return any(fnmatch.fnmatchcase(Path(relative).name, pattern) for pattern in EXCLUDED_VIDEOS)
 
@@ -108,6 +110,9 @@ class PRTDownloader(KS3Downloader):
                 raise DownloadError("Destination appeared during download; refusing to overwrite")
             payload.rename(destination)
         except (OSError, DownloadError) as error:
+            if not self.keep_failed_download:
+                shutil.rmtree(work)
+                raise DownloadError(str(error)) from error
             raise DownloadError(f"{error}; temporary data and log: {work}") from error
         shutil.rmtree(work, ignore_errors=True)
         return DownloadResult(destination, name)
@@ -255,7 +260,7 @@ def prepare_calibrations(sources, output, client):
     return prepared
 
 
-def download_chunk(source, output, tool, config, jobs, calibration):
+def download_chunk(source, output, tool, config, jobs, calibration, *, keep_failed_download=True):
     """Download and verify one chunk without downloading the rest of its batch."""
     if not CHUNK_PATH.fullmatch(source):
         raise ValueError(f"Expected a PRT chunk directory: {source}")
@@ -265,7 +270,9 @@ def download_chunk(source, output, tool, config, jobs, calibration):
     parent = output / date / device / session
     if not parent.resolve().is_relative_to(output):
         raise ValueError("Download destination escapes the batch directory")
-    result = PRTDownloader(parent, tool, config, jobs).download(source)
+    downloader = PRTDownloader(parent, tool, config, jobs)
+    downloader.keep_failed_download = keep_failed_download
+    result = downloader.download(source)
     for stream in VIDEO_STREAMS:
         if not any((result.path / stream).glob("*.mp4")):
             raise ValueError(f"Missing color video stream: {stream}")

@@ -22,7 +22,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parents[1]))
 from format_convert.field_naming import MOTION_FEATURES, image_feature
+from humancoin_datasets.common.rgb_video import RGB_ARGS
 
 spec = importlib.util.spec_from_file_location("prt_layout", ROOT / "src/mf_lerobot/utils.py")
 layout = importlib.util.module_from_spec(spec)
@@ -197,6 +199,46 @@ def stereo_geometry(cameras, source_masks, crop_shift_y=0):
     return params, maps
 
 
+OUTPUT_SIZE = (1728, 1296)
+
+
+def uniform_geometry(params):
+    """Transform rectified pixels using the same pixel centers as the resampler."""
+    width, height = params["resolution"]
+    left, top, right, bottom = params["crop_roi"]
+    if (width, height) == OUTPUT_SIZE:
+        return params
+    if (right - left, bottom - top) != (width, height):
+        raise ValueError("Existing rectified ROI does not match video dimensions")
+    unit = min(width // 4, height // 3)
+    if unit < 1:
+        raise ValueError("Empty 4:3 crop")
+    w, h = 4 * unit, 3 * unit
+    x, y = (width - w) // 2, (height - h) // 2
+    scale = OUTPUT_SIZE[0] / w
+    dx, dy = (scale - 1) / 2 - scale * x, (scale - 1) / 2 - scale * y
+    affine = np.array([[scale, 0, dx], [0, scale, dy], [0, 0, 1]])
+    # The disparity also scales. Multiplying Q by a common factor preserves XYZ/W.
+    inverse = np.eye(4)
+    inverse[:2, 3] = [-dx, -dy]
+    inverse[3, 3] = scale
+    return dict(params, resolution=list(OUTPUT_SIZE),
+                crop_roi=[left+x, top+y, left+x+w, top+y+h],
+                P1=(affine @ params["P1"]).tolist(), P2=(affine @ params["P2"]).tolist(),
+                Q=(np.asarray(params["Q"]) @ inverse).tolist())
+
+
+def output_geometry(cameras, params):
+    # Project directly into the output grid to avoid a second interpolation.
+    result = uniform_geometry(params)
+    maps = []
+    for i, camera in enumerate(cameras, 1):
+        maps.append(cv2.fisheye.initUndistortRectifyMap(
+            camera[0], camera[1], np.asarray(result[f"R{i}"]),
+            np.asarray(result[f"P{i}"]), OUTPUT_SIZE, cv2.CV_16SC2))
+    return result, maps
+
+
 def rectified_imucam_chain(chain, params, source_imucam):
     imucam, transforms = {}, []
     for i, (key, camera) in enumerate(chain.items(), 1):
@@ -341,8 +383,7 @@ def write_video(source, target, maps, source_size, size, count, fps, ffmpeg):
     width, height = size
     command = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-f", "rawvideo",
                "-pix_fmt", "bgr24", "-s", f"{width}x{height}", "-r", str(Fraction(str(fps))),
-               "-i", "pipe:0", "-an", "-c:v", "libx264", "-threads", "4", "-preset", "veryfast",
-               "-crf", "18", "-bf", "0", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(target)]
+               "-i", "pipe:0", "-an", "-threads", "4", *RGB_ARGS, str(target)]
     written = 0
     with av.open(str(source)) as container, subprocess.Popen(command, stdin=subprocess.PIPE) as encoder:
         try:
@@ -464,9 +505,12 @@ def convert(chunk, output, *, ffmpeg="ffmpeg", fps=30., task="", crop_shift_y=DE
             or times[-1] > chunk_info["end_timestamp_xrtime"] * 1000):
         raise ValueError("MP4 nanosecond capture times are outside the chunk microsecond clock range")
     source_masks = [recorded_field_of_view(path, len(times)) for path in paths]
-    params, maps = stereo_geometry(cameras, source_masks, crop_shift_y)
+    params, native_maps = stereo_geometry(cameras, source_masks, crop_shift_y)
+    del native_maps
     params.update(calibration_device_id=device, calibration_sha256=calibration_digest)
+    # Pixel thresholds are calibrated at the native rectification scale.
     verify_stereo(paths, cameras, params, len(times))
+    params, maps = output_geometry(cameras, params)
     origin, last = int(times[0]), int(times[-1])
     seconds, size = (times - origin) / 1e9, tuple(params["resolution"])
     output.parent.mkdir(parents=True, exist_ok=True)
