@@ -16,6 +16,7 @@ REPO = Path(__file__).resolve().parents[2]
 if __package__ in (None, ""):
     sys.path.insert(0, str(REPO))
 
+from humancoin_datasets.annotation_tasks import sync_task
 from humancoin_datasets.common.processes import run_logged_command
 from humancoin_datasets.download_data.base.batch import batch_name
 from humancoin_datasets.download_data.base.run import read_batch
@@ -23,12 +24,11 @@ from humancoin_datasets.download_data.downloader import RECEIPT
 from humancoin_datasets.download_data.wujiedongli.episodes import EpisodeDownloads
 from humancoin_datasets.download_data.wujiedongli.inventory import SOURCE, TASK
 from humancoin_datasets.upload_data.base.cleanup import file_sizes
-from humancoin_datasets.upload_data.base.publication import ANNOTATION, STEREO_KEYS, read_metadata
-from humancoin_datasets.upload_data.jingdong.final_batches import publish
-from humancoin_datasets.upload_data.ks3 import KS3, prefix
-from humancoin_datasets.upload_data.wujiedongli.run import (
-    DESTINATION, FLAT_EPISODE, plan_episode,
+from humancoin_datasets.upload_data.base.publication import (
+    ANNOTATION, STEREO_KEYS, PipelineKS3 as KS3, read_metadata, repair_sample,
 )
+from humancoin_datasets.upload_data.ks3 import prefix
+from humancoin_datasets.upload_data.wujiedongli.run import DESTINATION, FLAT_EPISODE, plan_episode, publish
 
 
 sys.path.insert(0, str(REPO / "third_party/Multi-Frequency-LeRobot"))
@@ -80,6 +80,7 @@ def reuse_published_episode(target, candidates, source_info, row, downloads, arg
         video_path.format(**index, video_key=key): path
         for key, path in ((converter.LEFT, left), (converter.RIGHT, right), (converter.DEPTH, depth))
     }
+    depth_remote_key = video_path.format(**index, video_key=converter.DEPTH)
     required = {
         *remote_videos, ANNOTATION, converter.CAMCHAIN_PATH, converter.DATASET_MANIFEST,
         converter.SOURCE_CALIBRATION_PATH, "meta/info.json", "meta/episodes.jsonl",
@@ -94,23 +95,72 @@ def reuse_published_episode(target, candidates, source_info, row, downloads, arg
         required.add(converter.IMUCAM_PATH)
     matches = []
     for uri, objects in candidates.items():
-        if not required <= objects.keys() or any(
-                objects[key]["size"] != downloads.objects[path]["size"] for key, path in remote_videos.items()):
+        if (not required <= objects.keys()
+                or objects[depth_remote_key]["size"] != downloads.objects[depth]["size"]
+                or any(objects[key]["size"] <= 0 for key in remote_videos)):
             continue
         with TemporaryDirectory() as temporary:
             sample = Path(temporary) / target.name
             for relative in ("meta/info.json", "meta/episodes.jsonl", ANNOTATION, converter.DATASET_MANIFEST):
                 item = objects[relative]
                 downloads.client.download(dict(item, source_uri=item["uri"]), sample / relative)
-            expected, info = plan_episode(sample, args.destination)
+            info = read_metadata(sample / "meta/info.json")
             metadata = read_metadata(sample / "meta/episodes.jsonl")
             manifest = read_metadata(sample / converter.DATASET_MANIFEST)
-            if (uri == expected and info.get("total_frames") == metadata.get("length") == row["length"]
-                    and info.get("fps") == source_info["fps"] and manifest.get("dataset_name") == downloads.directory.name):
+            rgb_ok = (converter.rgb_info_matches_spec(info)
+                      or all(objects[key]["size"] == downloads.objects[path]["size"]
+                             for key, path in remote_videos.items()))
+            if not (rgb_ok and info.get("total_frames") == metadata.get("length") == row["length"]
+                    and info.get("fps") == source_info["fps"]
+                    and manifest.get("dataset_name") == downloads.directory.name):
+                continue
+            try:
+                expected, _ = plan_episode(sample, args.destination)
+            except ValueError:
+                continue
+            if uri == expected:
                 matches.append(uri)
     if len(matches) > 1:
         raise ValueError(f"Multiple complete KS3 versions for {target.name}: {', '.join(matches)}")
     return next(iter(matches), None)
+
+
+def _remove_episode_dir(episode, expected_sizes=None):
+    if not episode.exists():
+        return
+    if episode.is_symlink() or episode.resolve() != episode:
+        raise ValueError(f"Unsafe converted episode directory: {episode}")
+    if expected_sizes is not None:
+        if not expected_sizes or file_sizes(episode) != expected_sizes:
+            raise ValueError(f"Converted files differ from the upload receipt: {episode}")
+    shutil.rmtree(episode)
+
+
+def _remove_raw_files(raw, paths, downloads):
+    for relative in paths:
+        path = raw / relative
+        if path.is_symlink() or not path.resolve().is_relative_to(raw.resolve()):
+            raise ValueError(f"Unsafe raw file path: {path}")
+        path.unlink(missing_ok=True)
+        path.with_name(path.name + ".part").unlink(missing_ok=True)
+        path.with_name(path.name + ".part.temp").unlink(missing_ok=True)
+        downloads.downloaded.pop(relative, None)
+
+
+def _remove_raw_task(raw, source, downloads):
+    if not raw.exists():
+        return
+    if raw.is_symlink() or raw.resolve() != raw:
+        raise ValueError(f"Unsafe raw task directory: {raw}")
+    for pattern in ("*.part", "*.part.temp"):
+        for stray in raw.rglob(pattern):
+            if stray.is_file() and not stray.is_symlink() and stray.resolve().is_relative_to(raw.resolve()):
+                stray.unlink(missing_ok=True)
+    receipt = raw / RECEIPT
+    download = read_metadata(receipt)
+    if download.get("source") != source or file_sizes(raw, exclude=receipt) != download.get("files"):
+        raise ValueError(f"Raw files differ from the download receipt: {raw}")
+    shutil.rmtree(raw)
 
 
 def process_task(source, raw_batch, output, report, args, client, published, uploaded):
@@ -125,39 +175,66 @@ def process_task(source, raw_batch, output, report, args, client, published, upl
                             "--dataset", str(episode), "--mode", "sampled"],
                            report / f"{episode.name}_load.log", cwd=REPO)
         video = episode / f"videos/chunk-000/{STEREO_KEYS[0]}/episode_000000.mp4"
-        run_logged_command([sys.executable, str(ARGUS), "--data", str(video), "--output", str(episode / ANNOTATION),
-                            "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", str(args.cap),
-                            "--retry-once"],
-                           report / f"{episode.name}_annotate.log", cwd=REPO)
+        annotation_path = episode / ANNOTATION
+        if not annotation_path.is_file():
+            run_logged_command([sys.executable, str(ARGUS), "--data", str(video), "--output", str(annotation_path),
+                                "--model", args.model, "--sample-fps", str(args.sample_fps), "--cap", str(args.cap),
+                                "--retry-once"],
+                               report / f"{episode.name}_annotate.log", cwd=REPO)
+        repair_sample(episode, report / episode.name, args.model, allow_relaxed_verb=True)
+        sync_task(episode)
         target, _ = plan_episode(episode, args.destination)
         receipt = client.upload_directory(episode, target, recursive_copy=True, exclude=("annotation/argus",))
-        uploaded[episode] = (target, receipt)
+        if args.delete_local:
+            _remove_episode_dir(episode, receipt["file_sizes"])
+            uploaded[episode] = (target, None)
+        else:
+            uploaded[episode] = (target, receipt)
 
     ffmpeg = shutil.which(args.ffmpeg)
+    encode_threads = getattr(args, "encode_threads", converter.DEFAULT_ENCODE_THREADS)
     with ThreadPoolExecutor(max_workers=min(args.jobs, 5)) as pool:
         downloads.download_metadata(pool)
         info, episodes, stats, tasks = converter.read_task_metadata(raw)
         targets = [output / f"{task}-episode_{row['episode_index']:06d}" for row in episodes]
         if set(output.glob(f"{task}-episode_*")) - set(targets):
             raise ValueError(f"Unexpected converted episodes for {task}: {output}")
-        for row, target in zip(episodes, targets):
+        episode_paths = [converter.episode_files(info, row) for row in episodes]
+        last_use = {}
+        for idx, paths in enumerate(episode_paths):
+            for relative in paths:
+                last_use[relative] = idx
+        for idx, (row, target, paths) in enumerate(zip(episodes, targets, episode_paths)):
+            if target.is_symlink():
+                raise ValueError(f"Unsafe episode directory: {target}")
+            releasable_raw = [relative for relative in paths if last_use[relative] <= idx]
             candidates = published.get(target.name)
-            if candidates and not target.exists():
+            if candidates:
                 uri = reuse_published_episode(target, candidates, info, row, downloads, args)
                 if uri:
-                    uploaded[target] = (uri, None)
+                    if args.delete_local:
+                        _remove_episode_dir(target)
+                        _remove_raw_files(raw, releasable_raw, downloads)
+                        uploaded[target] = (uri, None)
+                    else:
+                        local_receipt = {"file_sizes": file_sizes(target)} if target.exists() else None
+                        uploaded[target] = (uri, local_receipt)
                     continue
             cached = converter.reuse_episode(target, row["length"])
-            paths = converter.episode_files(info, row)
             if cached and args.delete_local:
                 # Include existing raw files in the cleanup receipt without downloading cached video again.
                 downloads.download(paths, pool, existing_only=True)
             else:
                 downloads.download(paths, pool)
             if not cached:
-                converter.convert_downloaded_episode(raw, target, info, row, stats, tasks, ffmpeg=ffmpeg)
+                converter.convert_downloaded_episode(raw, target, info, row, stats, tasks, ffmpeg=ffmpeg,
+                                                     encode_threads=encode_threads)
             process_episode(target)
+            if args.delete_local:
+                _remove_raw_files(raw, releasable_raw, downloads)
         downloads.save_receipt()
+        if args.delete_local:
+            _remove_raw_task(raw, source, downloads)
 
 
 def cleanup_batch(sources, raw, receipts):
@@ -221,13 +298,16 @@ def run_batch(batch, sources, args, client, published=None):
                     rows.append((source, target))
                     if receipt is not None:
                         receipts.append((episode, receipt))
-        if not failures and {sample for sample, _ in receipts} != set(output.glob("task-*")):
-            raise ValueError(f"Converted episodes do not match the source batch: {output}")
+        if not failures:
+            remaining = set(output.glob("task-*"))
+            expected = set() if args.delete_local else {sample for sample, _ in receipts}
+            if remaining != expected:
+                raise ValueError(f"Converted episodes do not match the source batch: {output}")
         if rows:
             publish(rows, batch, args.destination, args.output_root / "final_batch_csv", client)
         if failures:
             raise RuntimeError(f"{failures} of {len(sources)} tasks failed; published {len(rows)} episodes")
-        if args.delete_local:
+        if args.delete_local and receipts:
             cleanup_batch(sources, episode_raw, receipts)
 
 
@@ -248,6 +328,8 @@ def main(argv=None):
         Path("/opt/ks3/ks3util-config-team"), Path.home() / "ks3/ks3util-config-pwm",
     ) if path.is_file()), Path.home() / ".ks3utilconfig"))
     parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--encode-threads", type=int, default=4,
+                        help="libx264 threads per ffmpeg RGB encoding process (default: 4)")
     parser.add_argument("--model", default="qwen3.7-plus")
     parser.add_argument("--sample-fps", type=float, default=1)
     parser.add_argument("--cap", type=float, default=0, help="Argus spending limit per episode in USD; 0 disables it")
@@ -268,10 +350,11 @@ def main(argv=None):
         batches = [batch_name(str(index)) for index in range(args.start_batch, args.end_batch + 1)]
     else:
         parser.error("Specify --batch-id or an inclusive --start-batch/--end-batch range")
-    if (args.workers < 1 or not 1 <= args.jobs <= 10000 or not math.isfinite(args.sample_fps)
-            or args.sample_fps <= 0 or not math.isfinite(args.cap) or args.cap < 0
+    if (args.workers < 1 or not 1 <= args.jobs <= 10000 or args.encode_threads < 1
+            or not math.isfinite(args.sample_fps) or args.sample_fps <= 0
+            or not math.isfinite(args.cap) or args.cap < 0
             or not args.model.startswith(("qwen", "dashscope/"))):
-        parser.error("Invalid workers, jobs, Argus sampling rate, cap or model")
+        parser.error("Invalid workers, jobs, encode-threads, Argus sampling rate, cap or model")
     try:
         args.destination = prefix(args.destination)
     except ValueError as error:

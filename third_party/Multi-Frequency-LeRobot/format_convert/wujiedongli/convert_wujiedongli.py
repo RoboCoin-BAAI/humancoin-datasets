@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 import errno
+from functools import lru_cache
 import importlib.util
 import json
 import os
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 import av
 import numpy as np
@@ -23,7 +25,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parents[1]))
 from format_convert.field_naming import HAND_LANDMARK_NAMES, MOTION_FEATURES
+from humancoin_datasets.common.rgb_video import RGB_ARGS
 
 layout_spec = importlib.util.spec_from_file_location("wujiedongli_layout", ROOT / "src/mf_lerobot/utils.py")
 layout = importlib.util.module_from_spec(layout_spec)
@@ -36,9 +40,28 @@ RIGHT = "observation.images.head_right_rectified"
 SOURCE_RGB = {LEFT: SOURCE_LEFT, RIGHT: SOURCE_RIGHT}
 SOURCE_DEPTH = "observation.depth.left"
 DEPTH = "observation.images.depth_head_left_rectified"
+RGB_ENCODING_SPEC = {
+    "codec": "h264",
+    "encoder": "libx264",
+    "crf": 18,
+    "gop": 30,
+    "b_frames": 0,
+    "preset": "fast",
+    "pix_fmt": "yuv420p",
+}
+RGB_INFO_METADATA = {
+    "video.codec": RGB_ENCODING_SPEC["codec"],
+    "video.pix_fmt": RGB_ENCODING_SPEC["pix_fmt"],
+    "video.encoder": RGB_ENCODING_SPEC["encoder"],
+    "video.crf": RGB_ENCODING_SPEC["crf"],
+    "video.gop": RGB_ENCODING_SPEC["gop"],
+    "video.b_frames": RGB_ENCODING_SPEC["b_frames"],
+    "video.preset": RGB_ENCODING_SPEC["preset"],
+}
+DEFAULT_ENCODE_THREADS = 4
 CAMERA_CLOCKS = {LEFT: "left_rgb_timestamp", RIGHT: "right_rgb_timestamp", DEPTH: "depth_timestamp"}
 IMU = MOTION_FEATURES["imu"]
-POSE = MOTION_FEATURES["head_left_camera_pose"]
+POSE = "observation.head_left_camera_pose"
 MOTIONS = {
     POSE: "head_pose",
     **{f"observation.raw_hand_{side}_points": f"observation.hand_keypoints_3d_camera.{side}"
@@ -292,7 +315,8 @@ def feature_specs(info):
                              coordinate_frame="left_rgb_optical", unit="m")
     for key, source_key in SOURCE_RGB.items():
         spec = source[source_key]
-        features[key] = dict(spec, fps=spec["info"]["video.fps"], chunks_size=info["chunks_size"])
+        rgb_info = {**spec["info"], **RGB_INFO_METADATA}
+        features[key] = dict(spec, info=rgb_info, fps=spec["info"]["video.fps"], chunks_size=info["chunks_size"])
     depth = info["depth"]
     rgb_outputs = {source_key: key for key, source_key in SOURCE_RGB.items()}
     aligned_to = rgb_outputs.get(depth["aligned_to"], depth["aligned_to"])
@@ -306,6 +330,137 @@ def feature_specs(info):
     features[DEPTH] = dict(dtype="video", shape=[height, width, 3], names=["height", "width", "channels"],
                            fps=info["fps"], chunks_size=info["chunks_size"], info=depth_info)
     return features
+
+
+@lru_cache(maxsize=8)
+def _passthrough_args(ffmpeg):
+    result = subprocess.run([ffmpeg, "-hide_banner", "-h", "long"], capture_output=True, text=True, check=False)
+    help_text = (result.stdout or "") + "\n" + (result.stderr or "")
+    if "-fps_mode" in help_text:
+        return ("-fps_mode", "passthrough")
+    return ("-vsync", "0")
+
+
+def rgb_info_matches_spec(info):
+    features = info.get("features") if isinstance(info, dict) else None
+    if not isinstance(features, dict):
+        return False
+    for key in SOURCE_RGB:
+        feature = features.get(key)
+        feature_info = feature.get("info") if isinstance(feature, dict) else None
+        if not isinstance(feature_info, dict):
+            return False
+        for field, expected in RGB_INFO_METADATA.items():
+            if feature_info.get(field) != expected:
+                return False
+    return True
+
+
+def video_matches_rgb_spec(path, *, width=None, height=None, count=None, fps=None, check_decode=False):
+    path = Path(path)
+    if not path.is_file():
+        return False
+    try:
+        with av.open(str(path)) as container:
+            if len(container.streams.video) != 1:
+                return False
+            stream = container.streams.video[0]
+            codec_ctx = stream.codec_context
+            if (codec_ctx.name != RGB_ENCODING_SPEC["codec"]
+                    or codec_ctx.pix_fmt != RGB_ENCODING_SPEC["pix_fmt"]
+                    or codec_ctx.has_b_frames != RGB_ENCODING_SPEC["b_frames"]
+                    or stream.start_time not in (0, None)):
+                return False
+            if width is not None and stream.width != width:
+                return False
+            if height is not None and stream.height != height:
+                return False
+            if count is not None and stream.frames and stream.frames != count:
+                return False
+            if fps is not None and not np.isclose(float(stream.average_rate or 0), fps):
+                return False
+
+            packet_count = 0
+            prev_dts = None
+            keyframes = []
+            for packet in container.demux(stream):
+                if packet.dts is None:
+                    continue
+                if packet.pts is None or packet.pts != packet.dts:
+                    return False
+                if prev_dts is not None and packet.dts <= prev_dts:
+                    return False
+                if packet.is_keyframe:
+                    keyframes.append(packet_count)
+                prev_dts = packet.dts
+                packet_count += 1
+
+            if packet_count == 0 or (count is not None and packet_count != count):
+                return False
+            if not keyframes or keyframes[0] != 0:
+                return False
+            max_gop = RGB_ENCODING_SPEC["gop"]
+            for prev_kf, next_kf in zip(keyframes, keyframes[1:]):
+                if next_kf - prev_kf > max_gop:
+                    return False
+            if packet_count - keyframes[-1] > max_gop:
+                return False
+
+            if check_decode:
+                expected_w, expected_h = stream.width, stream.height
+                targets = sorted({0, packet_count // 2, packet_count - 1})
+                time_base = stream.time_base
+                avg_rate = float(stream.average_rate or fps or 30.0)
+                for idx in targets:
+                    if idx == 0:
+                        container.seek(0)
+                    else:
+                        ts = int(round((idx / avg_rate) / float(time_base)))
+                        container.seek(max(0, ts), stream=stream, backward=True, any_frame=False)
+                    decoded = None
+                    for frame in container.decode(stream):
+                        decoded = frame
+                        break
+                    if decoded is None:
+                        return False
+                    arr = decoded.to_ndarray(format="rgb24")
+                    if arr.shape != (expected_h, expected_w, 3):
+                        return False
+    except Exception:
+        return False
+    return True
+
+
+def encode_rgb_video(source, target, info, count, *, ffmpeg=None, encode_threads=DEFAULT_ENCODE_THREADS):
+    height, width, _ = info["shape"]
+    fps = info["fps"]
+    source, target = Path(source), Path(target)
+    with av.open(str(source)) as video:
+        stream, = video.streams.video
+        if ((stream.width, stream.height, stream.frames) != (width, height, count)
+                or not np.isclose(float(stream.average_rate or 0), fps)
+                or stream.start_time not in (0, None)):
+            raise ValueError(f"Unexpected video dimensions, frame count or timing: {source}")
+    executable = shutil.which(ffmpeg) if ffmpeg is not None else shutil.which("ffmpeg")
+    if not executable:
+        raise RuntimeError(f"FFmpeg executable not found for RGB video encoding: {ffmpeg or 'ffmpeg'}")
+    if encode_threads < 1:
+        raise ValueError(f"Invalid encode_threads: {encode_threads}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(f".{target.name}.{uuid4().hex}.tmp.mp4")
+    try:
+        subprocess.run([
+            executable, "-nostdin", "-v", "error", "-xerror", "-y",
+            "-threads", "2", "-i", str(source), "-map", "0:v:0",
+            *_passthrough_args(executable),
+            "-an", "-threads", str(encode_threads), *RGB_ARGS,
+            str(temp),
+        ], check=True)
+        if not video_matches_rgb_spec(temp, width=width, height=height, count=count, fps=fps, check_decode=True):
+            raise ValueError(f"Encoded RGB video failed spec verification: {source}")
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def copy_video(source, target, info, count, *, ffmpeg=None):
@@ -327,7 +482,7 @@ def copy_video(source, target, info, count, *, ffmpeg=None):
 
 
 def convert_episode(source, stage, info, episode, stats, features, task_names, start_index, *,
-                    table, codebase_version, ffmpeg):
+                    table, codebase_version, ffmpeg, encode_threads=DEFAULT_ENCODE_THREADS):
     ep, count = episode["episode_index"], episode["length"]
     if (count < 1 or len(table) != count or np.any(table["episode_index"].to_numpy() != ep)
             or not np.array_equal(table["frame_index"].to_numpy(), np.arange(count))
@@ -357,7 +512,11 @@ def convert_episode(source, stage, info, episode, stats, features, task_names, s
             relative = info["video_path"].format(video_key=source_key, chunk_index=episode[f"{prefix}/chunk_index"],
                                                   file_index=episode[f"{prefix}/file_index"])
         video = layout.DEFAULT_VIDEO_PATH.format(**OUTPUT_EPISODE, video_key=key)
-        copy_video(source_file(source, relative), stage / video, features[key], count, ffmpeg=ffmpeg)
+        if key == DEPTH:
+            copy_video(source_file(source, relative), stage / video, features[key], count, ffmpeg=ffmpeg)
+        else:
+            encode_rgb_video(source_file(source, relative), stage / video, features[key], count,
+                             ffmpeg=ffmpeg, encode_threads=encode_threads)
         pq.write_table(pa.table({**common, "timestamp": clock(table, clock_key)}),
                        index.parent / f"{key}.parquet")
     calibration = write_calibration(stage, info, table, ep)
@@ -413,27 +572,31 @@ def reuse_episode(target, length):
     return True
 
 
-def write_episode(source, target, info, row, stats, features, tasks, start_index, intermediate, v21, ffmpeg):
+def write_episode(source, target, info, row, stats, features, tasks, start_index, intermediate, v21, ffmpeg,
+                  encode_threads=DEFAULT_ENCODE_THREADS):
     ep = row["episode_index"]
     relative = v21["data_path"].format(episode_chunk=ep // v21["chunks_size"], episode_index=ep)
     table = pq.read_table(source_file(intermediate, relative))
     with TemporaryDirectory(prefix=f".{target.name}.partial-", dir=target.parent) as directory:
         stage = Path(directory)
         convert_episode(source, stage, info, row, stats[ep], features, tasks, start_index,
-                        table=table, codebase_version=v21["codebase_version"], ffmpeg=ffmpeg)
+                        table=table, codebase_version=v21["codebase_version"], ffmpeg=ffmpeg,
+                        encode_threads=encode_threads)
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"Refusing to overwrite: {target}")
         stage.rename(target)
 
 
-def convert_downloaded_episode(source, target, info, row, stats, tasks, *, ffmpeg):
+def convert_downloaded_episode(source, target, info, row, stats, tasks, *, ffmpeg,
+                               encode_threads=DEFAULT_ENCODE_THREADS):
     with TemporaryDirectory(prefix=f".{target.name}.nvidia-", dir=target.parent) as temp:
         intermediate, v21 = run_nvidia_conversion(source, Path(temp), info, [row], tasks, subset=True)
         write_episode(source, target, info, row, stats, feature_specs(info), tasks, row["dataset_from_index"],
-                      intermediate, v21, ffmpeg)
+                      intermediate, v21, ffmpeg, encode_threads=encode_threads)
 
 
-def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
+def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None,
+            encode_threads=DEFAULT_ENCODE_THREADS):
     source, output = Path(source).expanduser().resolve(), Path(output).expanduser().resolve()
     if output.is_relative_to(source):
         raise ValueError(f"Task output must be a directory outside the source: {output}")
@@ -469,7 +632,7 @@ def convert(source, output, *, ffmpeg=None, resume=False, on_episode=None):
             if not reused:
                 try:
                     write_episode(source, target, info, row, stats, features, tasks, start_index,
-                                  intermediate, v21, ffmpeg)
+                                  intermediate, v21, ffmpeg, encode_threads=encode_threads)
                 except Exception as error:
                     failed += 1
                     print(f"Failed {target}: {error}", file=sys.stderr, flush=True)
@@ -484,9 +647,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="A task directory or a downloaded batch")
     parser.add_argument("--output-dir", type=Path, required=True, help="Output root for task-*-episode_XXXXXX datasets")
-    parser.add_argument("--ffmpeg", help="FFmpeg executable for an optional first-frame decode check")
+    parser.add_argument("--ffmpeg", help="FFmpeg executable for RGB re-encoding and depth decode checks")
+    parser.add_argument("--encode-threads", type=int, default=DEFAULT_ENCODE_THREADS,
+                        help="libx264 threads per ffmpeg process (default: 4)")
     parser.add_argument("--resume", action="store_true", help="Reuse existing episodes that match the source metadata")
     args = parser.parse_args(argv)
+    if args.encode_threads < 1:
+        parser.error("--encode-threads must be >= 1")
     ffmpeg = shutil.which(args.ffmpeg) if args.ffmpeg is not None else None
     if args.ffmpeg and ffmpeg is None:
         parser.error(f"FFmpeg executable not found: {args.ffmpeg}")
@@ -500,7 +667,8 @@ def main(argv=None):
     failed = 0
     for task in tasks:
         try:
-            converted, failed_episodes = convert(task, output, ffmpeg=ffmpeg, resume=args.resume)
+            converted, failed_episodes = convert(task, output, ffmpeg=ffmpeg, resume=args.resume,
+                                                 encode_threads=args.encode_threads)
         except Exception as error:
             failed += 1
             print(f"Failed {task}: {error}", file=sys.stderr, flush=True)

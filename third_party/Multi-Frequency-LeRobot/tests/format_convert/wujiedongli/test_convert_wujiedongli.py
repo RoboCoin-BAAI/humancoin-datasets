@@ -1,10 +1,12 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
@@ -117,9 +119,21 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
     (meta / "episodes_stats.jsonl").write_text('{"episode_index":0,"stats":{}}\n{"episode_index":1,"stats":{}}\n')
     (meta / "tasks.jsonl").write_text('{"task_index":0,"task":"test"}\n{"task_index":2,"task":"second"}\n')
 
+    copied_sources = []
+    encoded_sources = []
+
     def copy_video(src, dst, spec, count, *, ffmpeg):
         assert count == 2
         assert ffmpeg == shutil.which(sys.executable)
+        copied_sources.append(src.name)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dst)
+
+    def encode_rgb_video(src, dst, spec, count, *, ffmpeg, encode_threads=4):
+        assert count == 2
+        assert ffmpeg == shutil.which(sys.executable)
+        assert encode_threads == 4
+        encoded_sources.append(src.name)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
 
@@ -155,6 +169,7 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
 
     monkeypatch.setattr(converter.subprocess, "run", nvidia_convert)
     monkeypatch.setattr(converter, "copy_video", copy_video)
+    monkeypatch.setattr(converter, "encode_rgb_video", encode_rgb_video)
     assert converter.main(["--source", str(batch), "--output-dir", str(converted),
                            "--ffmpeg", sys.executable]) == 0
     second_output = output.with_name("task-1-episode_000001")
@@ -238,11 +253,17 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
     for side in ("left", "right"):
         assert Path(manifest["videos"][side]["path"]).parent.name == f"observation.images.head_{side}_rectified"
         assert (output / manifest["videos"][side]["path"]).read_bytes() == f"observation.images.{side}_rgb".encode()
+        rgb_info = info["features"][f"observation.images.head_{side}_rectified"]["info"]
+        for field, expected in converter.RGB_INFO_METADATA.items():
+            assert rgb_info[field] == expected
+    assert converter.rgb_info_matches_spec(info)
+    assert len(encoded_sources) == 8 and len(copied_sources) == 4
     depth_key = "observation.images.depth_head_left_rectified"
     depth_info = info["features"][depth_key]["info"]
     assert depth_info["video.is_depth_map"] and depth_info["depth.dtype"] == "uint16"
     assert depth_info["depth.encoding"] == "drgb" and depth_info["depth.scale"] == .001
     assert depth_info["depth.aligned_to"] == converter.LEFT and depth_info["depth.unit"] == "mm"
+    assert "video.crf" not in depth_info and depth_info["video.pix_fmt"] == "yuv444p"
     assert converter.SOURCE_DEPTH not in info["features"]
     assert pq.read_table(data / f"{depth_key}.parquet")["timestamp"].to_pylist() == [0., .035]
     depth = output / info["video_path"].format(video_key=depth_key, episode_chunk=0, episode_index=0)
@@ -268,3 +289,42 @@ def test_convert_writes_master_on_left_capture_clock(tmp_path, monkeypatch):
     assert master["episode_index"].to_pylist() == master["task_index"].to_pylist() == [0, 0]
     assert pq.read_table(data / f"{converter.IMU}.parquet")["episode_index"].to_pylist() == [0, 0]
     assert (other / depth.relative_to(output)).read_bytes() == (converter.SOURCE_DEPTH + "-second").encode()
+
+
+def _make_video(ffmpeg, path, *, frames=60, width=64, height=64, fps=30, preset="veryfast", crf="23",
+                gop="250", bf="3", pix_fmt="yuv420p", lossless=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg, "-nostdin", "-v", "error", "-y",
+        "-f", "lavfi", "-i", f"testsrc2=size={width}x{height}:rate={fps}",
+        "-frames:v", str(frames), "-an", "-c:v", "libx264", "-preset", preset,
+        "-g", str(gop), "-bf", str(bf), "-pix_fmt", pix_fmt,
+    ]
+    if lossless:
+        cmd.extend(["-qp", "0"])
+    else:
+        cmd.extend(["-crf", str(crf)])
+    cmd.extend(["-movflags", "+faststart", str(path)])
+    subprocess.run(cmd, check=True)
+
+
+def test_encode_rgb_video_matches_spec(tmp_path):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        pytest.skip("ffmpeg not available")
+    legacy_left = tmp_path / "legacy_left.mp4"
+    _make_video(ffmpeg, legacy_left, frames=65, preset="veryfast", crf="23", gop="250", bf="3")
+    assert not converter.video_matches_rgb_spec(legacy_left, width=64, height=64, count=65, fps=30)
+
+    encoded_left = tmp_path / "encoded_left.mp4"
+    spec = {"shape": [64, 64, 3], "fps": 30.0}
+    converter.encode_rgb_video(legacy_left, encoded_left, spec, 65, ffmpeg=ffmpeg, encode_threads=2)
+    assert converter.video_matches_rgb_spec(encoded_left, width=64, height=64, count=65, fps=30, check_decode=True)
+
+    wrong_gop = tmp_path / "wrong_gop.mp4"
+    _make_video(ffmpeg, wrong_gop, frames=65, preset="fast", crf="18", gop="60", bf="0")
+    assert not converter.video_matches_rgb_spec(wrong_gop, width=64, height=64, count=65, fps=30)
+
+    wrong_bf = tmp_path / "wrong_bf.mp4"
+    _make_video(ffmpeg, wrong_bf, frames=65, preset="fast", crf="18", gop="30", bf="2")
+    assert not converter.video_matches_rgb_spec(wrong_bf, width=64, height=64, count=65, fps=30)

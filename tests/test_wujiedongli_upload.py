@@ -40,3 +40,14 @@ def test_upload_requires_flat_episode_directories(batch):
     (batch / "task-129-episode_000000").rename(nested)
     with pytest.raises(ValueError, match="Invalid conversion directory"):
         run.plan_episode(nested, run.DESTINATION)
+
+
+@pytest.mark.parametrize("bad_task", [None, "other task", "other_task"])
+def test_upload_rejects_missing_or_other_task_name(batch, bad_task):
+    sample = batch / "task-129-episode_000000"
+    ann = sample / ANNOTATION
+    data = json.loads(ann.read_text())
+    data["task_name"] = bad_task
+    ann.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="task_name|other_task"):
+        run.plan_episode(sample, run.DESTINATION)
